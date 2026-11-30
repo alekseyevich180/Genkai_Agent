@@ -1,0 +1,40 @@
+# 示例 7：Zn 掺杂 α-Al2O3（mp-1143，2 倍常规胞 = 60 原子近立方超胞，1 Zn / 2 Zn）→ 4500 K 熔化 → 300 K 退火非晶块体
+# 用法：./genkai check examples/mlip_jobs/07_doped_al2o3_zn_amorphous.yaml
+#       ./genkai run   examples/mlip_jobs/07_doped_al2o3_zn_amorphous.yaml   # 仅在获准的 GPU 服务器上运行
+
+output: runs/07_doped_al2o3_zn_amorphous
+mlip: uma
+
+pipeline:
+  - method: doped
+    input: ../../sample/crystals/stable/cif/07_Al2O3_alpha_corundum_mp-1143.cif
+    supercell_matrix: [2, -1, 0, -1, 2, 0, -1, -1, 2]
+    host_element: Al
+    dopant_element: Zn
+    dopant_counts: [1, 2]
+    samples_per_count: 1
+    placement: spread
+    seed: 42
+    export: [cif, vasp]
+    pick: all
+
+  - method: amorphous_bulk
+    supercell: [1, 1, 1]
+    density: 3.35
+    melt_temperature: 4500
+    melt_ps: 70
+    quench_rate: 50
+    final_temperature: 300
+    anneal_ps: 70
+    timestep: 1.0
+    friction: 0.01
+    samples: 1
+    initial_rattle: 0.25
+    max_melt_retries: 1
+    melt_retry_step: 500
+    max_melt_temperature: 5000
+    fmax: 0.02
+    max_steps: 2000
+    trajectory_interval: 1000
+    seed: 42
+    export: [cif, vasp]

@@ -6,6 +6,7 @@ def test_surface_algorithm_modules_have_library_owners() -> None:
     modules = (
         "genkai.modeling.surface.builders.slab",
         "genkai.modeling.surface.builders.vacancy",
+        "genkai.modeling.surface.builders.doped",
         "genkai.modeling.surface.builders.adsorbate",
         "genkai.modeling.surface.builders.materials_project_slab",
         "genkai.modeling.surface.screening.cluster_search",

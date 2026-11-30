@@ -200,6 +200,50 @@ _register(Method(
 ))
 
 _register(Method(
+    name="doped",
+    title="元素替换掺杂",
+    summary="在块体晶体或 slab 中用指定元素替换基体原子（支持扩胞、多掺杂数与分散/近邻/随机排布）",
+    module="genkai.modeling.surface.builders.doped",
+    fixed_expected=False,
+    vacuum_expected=False,
+    options=(
+        Option("input", "--input", "path", "块体晶体或 slab 结构文件（CIF、POSCAR、extxyz 等）", required=True, example="<结构.cif>"),
+        Option("input_format", "--input-format", "str", "输入文件格式（扩展名无法判断时填写，如 vasp）"),
+        Option("host_element", "--host-element", "str", "被替换的基体元素符号，如 Al", required=True, example="Al"),
+        Option("dopant_element", "--dopant-element", "str", "掺入的替代元素符号，如 Zn", required=True, example="Zn"),
+        Option("dopant_counts", "--dopant-counts", "ints", "替换原子数列表，如 [1, 2]，每个数生成一组结构", suggested=True, example="[1, 2]"),
+        Option("samples_per_count", "--samples-per-count", "int", "每个替换数量生成的不同构型数"),
+        Option("placement", "--placement", "str", "多掺杂排布：spread（尽量分散）、random（随机）、nearest（近邻）"),
+        Option("supercell", "--supercell", "ints", "掺杂前扩胞倍数，如 [2, 2, 2]", length=3),
+        Option("supercell_matrix", "--supercell-matrix", "ints", "掺杂前 3×3 整数扩胞矩阵（按行展开 9 个整数，用于构造近立方超胞）", length=9),
+        Option("min_atoms", "--min-atoms", "int", "掺杂前自动选择接近立方、原子数不少于此值的超胞"),
+        Option("components", "--components", "words", "允许替换的原子来源部分：substrate、overlayer；默认 substrate"),
+        Option("surface_depth", "--surface-depth", "float", "仅在表面顶部以下这么深（Å）内替换（表面掺杂）；写了就不再用 z_frac"),
+        Option("z_frac_min", "--z-frac-min", "float", "可选位点的最小分数坐标 z（0–1）"),
+        Option("z_frac_max", "--z-frac-max", "float", "可选位点的最大分数坐标 z（0–1）"),
+        Option("fixed_fraction", "--fixed-fraction", "float", "无 FixAtoms 时固定底部比例（块体默认 0 不固定；已有 FixAtoms 自动保留）"),
+        SEED,
+        EXPORT,
+    ),
+    groups=(
+        Group(
+            ("supercell", "supercell_matrix", "min_atoms"),
+            "at_most_one",
+            "掺杂前扩胞：supercell、supercell_matrix 与 min_atoms 最多写一个",
+        ),
+    ),
+    output_flag="--output-dir",
+    outputs=("doped_structures.extxyz",),
+    locked=("--calculator=none", "--max-steps=0"),
+    notes=(
+        "默认只做几何替换（未弛豫）；写 mlip: <配置名> 且 max_steps > 0 可启用 MLIP 弛豫。",
+        "原子按元素连续分组输出，导出的 VASP POSCAR 可直接配合标准 POTCAR 使用。",
+        "体相掺杂后串接 amorphous_bulk 时，后续步骤默认保持超胞（supercell: [1, 1, 1]）以免掺杂数倍增。",
+    ),
+    calculator_flag="--calculator",
+))
+
+_register(Method(
     name="adsorbate",
     title="分子吸附",
     summary="把气体或有机分子放到 slab 表面位点上，生成不同覆盖度的结构",
@@ -397,7 +441,7 @@ RELAX_OPTIONS = (
 SEARCH_STEPS = Option("screen_steps", "--screen-steps", "int", "每个搜索候选的短弛豫步数")
 
 # Existing structure-generation methods opt into energies with just mlip: <profile>.
-for _name in ("slab", "vacancy", "adsorbate"):
+for _name in ("slab", "vacancy", "doped", "adsorbate"):
     _method = METHODS[_name]
     _extra = (
         (Option("fmax", "--fmax", "float", "弛豫力阈值（eV/Å）"),
@@ -408,6 +452,8 @@ for _name in ("slab", "vacancy", "adsorbate"):
     )
     if _name == "vacancy":
         _extra += (Option("mu_o", "--mu-o", "float", "氧化学势参考（eV），真实空位能计算时请自行确定"),)
+    if _name == "doped":
+        _extra += (Option("relax_cell", "--relax-cell", "bool", "true 时在 MLIP 弛豫中同时弛豫晶胞（块体用；slab 保持 false）"),)
     METHODS[_name] = replace(_method, options=(*_method.options, *_extra))
 
 _register(Method(
@@ -421,6 +467,7 @@ _register(Method(
         Option("anchor_kind", "--anchor-kind", "str", "锚定基团类型"),
         Option("anchor_atoms", "--anchor-atoms", "ints", "锚定原子序号（从 0 开始）"),
         Option("site_symbols", "--site-symbols", "words", "锚定表面元素"),
+        Option("surface_depth", "--surface-depth", "float", "表面层厚度（Å），非晶或粗糙表面可适当加大"),
         Option("acidic_h", "--acidic-h", "str", "酸性 H 的处理方式"),
         Option("bond_length", "--bond-length", "float", "锚定键长（Å）"),
         Option("max_span", "--max-span", "float", "同组锚定位点的最大跨度（Å）"),

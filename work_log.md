@@ -4,6 +4,11 @@
 
 ## 当前恢复入口（SAGE 分支）
 
+- 2026-11-30：新增元素替换掺杂方法 `doped`（`builders/doped.py`、`jobs.py`、`pipeline.py`、`scripts/doped/doped_builder.py`），
+  支持块体/表面替换、近立方扩胞矩阵、分散/近邻/随机排布、统一 VASP `POTCAR` 元素顺序以及 `doped → amorphous_bulk`
+  流水线串接；新增 α-Al2O3（mp-1143）2 倍常规胞等价 60 原子 1-Zn / 2-Zn 非晶熔融-淬火（4500 K 20 ps → 300 K 15 ps）任务配置与 Slurm 脚本，
+  完成全量 pytest（270 passed）、冒烟（PASS 32 / WARN 0 / FAIL 0 / SKIP 2）与离线 `--check` 预检（未提交 GPU 计算）。
+  详见 [2026-11-30](work_logs/2026-11-30.md)。
 - 2026-11-25：简化用法：吸附分子可直接写气体名、流水线吸附默认 1 个分子；新增 `examples/recipes/` 12 个常见气敏体系配方；
   修复 ALD 岛下方位点仍被当作吸附位点的问题；接入结构库 `sample/` 与 `genkai-surface random` 随机生成，
   AGENTS.md 新增“项目工作原理”。详见 [2026-11-25](work_logs/2026-11-25.md)。

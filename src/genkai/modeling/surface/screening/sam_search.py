@@ -382,6 +382,7 @@ def run_sam_search(
         frame.info["frame_id"] = frame_id
 
     structures_path = write_frames(outdir / "sam_search_structures.extxyz", frames)
+    best_path = write_frames(outdir / "sam_search_best.extxyz", [frames[1]]) if len(frames) > 1 else None
     exported = export_frames(frames, outdir / "exports", "sam_search", export) if export else []
     manifest = {
         "schema_version": "1.0",
@@ -403,6 +404,7 @@ def run_sam_search(
             "mode": sam_settings.binding_mode,
             "acidic_h_policy": builder.h_policy,
             "site_selection": builder.site_selection,
+            "effective_surface_depth_A": round(builder.surface_depth, 3),
             "site_groups_available": len(groups),
         },
         "references_eV": refs,
@@ -411,7 +413,11 @@ def run_sam_search(
         "trials": trial_rows,
         "ranked_single_molecule": singles,
         "coverage": coverage_reports,
-        "files": {"structures": structures_path.as_posix(), "exports": [p.as_posix() for p in exported]},
+        "files": {
+            "structures": structures_path.as_posix(),
+            "best_structure": best_path.as_posix() if best_path is not None else None,
+            "exports": [p.as_posix() for p in exported],
+        },
         "validation": {"notes": notes},
         "conventions": {"frames": "0 = relaxed clean slab, then ranked single-molecule structures, then coverage layers"},
     }
@@ -496,6 +502,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--binding-mode", required=True)
     parser.add_argument("--acidic-h", choices=ACIDIC_H_POLICIES, default="auto")
     parser.add_argument("--site-symbols", default=None)
+    parser.add_argument("--surface-depth", type=float, default=2.5)
     parser.add_argument("--bond-length", type=float, default=None)
     parser.add_argument("--max-span", type=float, default=None)
     parser.add_argument(
@@ -529,6 +536,7 @@ def main(argv: list[str] | None = None) -> int:
             bond_length=args.bond_length,
             acidic_h=args.acidic_h,
             site_symbols=tuple(s.strip() for s in args.site_symbols.split(",")) if args.site_symbols else None,
+            surface_depth=args.surface_depth,
             max_span=args.max_span,
             seed=args.seed,
         )

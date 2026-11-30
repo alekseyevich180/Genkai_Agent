@@ -1,0 +1,12 @@
+# 示例 11：在 α-Al2O3（mp-1143）60 原子近立方超胞中用 Zn 替换 1 个和 2 个 Al
+# 结果：examples/surface_jobs/runs/11_doped_al2o3_zn/doped_structures.extxyz 及 exports/*.vasp
+
+method: doped
+input: '../../sample/crystals/stable/cif/07_Al2O3_alpha_corundum_mp-1143.cif'
+supercell_matrix: [2, -1, 0, -1, 2, 0, -1, -1, 2]
+host_element: Al
+dopant_element: Zn
+dopant_counts: [1, 2]
+samples_per_count: 1
+placement: spread
+export: [cif, vasp]

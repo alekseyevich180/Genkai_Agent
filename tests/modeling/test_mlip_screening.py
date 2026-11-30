@@ -463,3 +463,67 @@ def test_cluster_search_morphology_filters_and_isolated_cluster_boxing(tmp_path)
     assert bool(refined_df.iloc[0]["morphology_ok"]) is True
     assert int(refined_df.iloc[0]["n_anchor_atoms"]) >= 2
     assert int(refined_df.iloc[0]["n_components"]) == 1
+
+
+def test_sam_builder_and_sam_search_handle_corrugated_surface_depth_and_export_best_extxyz(tmp_path) -> None:
+    from ase.constraints import FixAtoms
+    from genkai.modeling.surface.app import jobs
+    from genkai.modeling.surface.builders.sam import SamBuildError, SamBuilder, SamSettings, resolve_anchor_group
+    from genkai.modeling.surface.screening import sam_search
+    from genkai.modeling.surface.structure_io import components, label_components, write_frames
+
+    # Corrugated amorphous-like TiO2 surface: 1 protruding terminal O at z=12.4 A sits right above
+    # the highest Ti (z=10.8 A, occluding it), while exposed undercoordinated Ti atoms sit at z=9.4 A
+    # (3.0 A below z_max, missed by default 2.5 A depth unless corrugated protrusion fallback widens depth).
+    corrugated = Atoms(
+        symbols=["Ti", "Ti", "Ti", "Ti", "Ti", "O", "O", "O", "O", "O", "O", "O", "O", "O", "O"],
+        positions=[
+            [2.0, 2.0, 6.0], [6.0, 2.0, 6.0], [2.0, 6.0, 6.0], [6.0, 6.0, 9.4], [2.0, 2.0, 10.8],
+            [2.0, 2.0, 12.4],  # single protruding terminal Ti=O oxygen covering Ti at (2,2,10.8)
+            [2.0, 4.0, 6.0], [4.0, 2.0, 6.0], [6.0, 4.0, 6.0], [4.0, 6.0, 6.0],
+            [2.0, 2.0, 7.8], [6.0, 2.0, 7.8], [2.0, 6.0, 7.8], [6.0, 6.0, 7.6], [4.0, 6.0, 9.2],
+        ],
+        cell=[10.0, 10.0, 24.0],
+        pbc=True,
+    )
+    corrugated.set_constraint(FixAtoms(indices=[0, 1, 2]))
+    label_components(corrugated, "substrate")
+    slab_path = write_frames(tmp_path / "corrugated_tio2.extxyz", [corrugated])
+
+    molecule, _ = read_molecule(EXAMPLES / "4-acid.vasp")
+    group = resolve_anchor_group(molecule)
+    builder = SamBuilder(corrugated, molecule, group, SamSettings("monodentate", site_symbols=("Ti",), surface_depth=2.5))
+    assert any(site.index == 3 for site in builder.sites)
+    assert builder.surface_depth > 2.5
+    assert "widened" in builder.site_selection
+
+    # Flat slab where Ti is genuinely buried (>3.5 A deep under a flat O top layer) must still fail cleanly.
+    flat_buried = Atoms(
+        symbols=["Ti", "Ti", "O", "O", "O", "O", "O", "O"],
+        positions=[
+            [2.0, 2.0, 4.0], [6.0, 6.0, 4.0],
+            [2.0, 2.0, 8.0], [6.0, 2.0, 8.0], [2.0, 6.0, 8.0], [6.0, 6.0, 8.0], [4.0, 4.0, 8.0], [0.0, 0.0, 8.0],
+        ],
+        cell=[10.0, 10.0, 22.0],
+        pbc=True,
+    )
+    with pytest.raises(SamBuildError, match="No exposed Ti"):
+        SamBuilder(flat_buried, molecule, group, SamSettings("monodentate", site_symbols=("Ti",), surface_depth=2.5))
+
+    # jobs.py exposes surface_depth on sam_search, and sam_search CLI accepts --surface-depth and exports sam_search_best.extxyz.
+    assert "surface_depth" in jobs.METHODS["sam_search"].keys
+    out_dir = tmp_path / "sam_out"
+    code = sam_search.main(
+        [
+            "--surface", str(slab_path), "--molecule", str(EXAMPLES / "4-acid.vasp"),
+            "--binding-mode", "monodentate", "--site-symbols", "Ti", "--surface-depth", "4.0",
+            "--search-calculator", "none", "--n-trials", "4", "--top-k", "1",
+            "--coverage-counts", "1", "--seed", "7", "--output-dir", str(out_dir),
+        ]
+    )
+    assert code == 0
+    best_path = out_dir / "sam_search_best.extxyz"
+    assert best_path.is_file()
+    best = read(best_path)
+    assert best.constraints and list(best.constraints[0].index) == [0, 1, 2]
+    assert "sam" in set(components(best).tolist())

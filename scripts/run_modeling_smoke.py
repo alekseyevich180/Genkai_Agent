@@ -84,6 +84,10 @@ INPUTS: dict[str, tuple[Path, str]] = {
     ),
     "a_sno2": (ROOT / "tests" / "amorphous" / "SnO2", "amorphous SnO2, 48 atoms (extension-less POSCAR)"),
     "a_tio2": (ROOT / "tests" / "amorphous" / "TiO2.vasp", "amorphous TiO2, 48 atoms"),
+    "al2o3_bulk": (
+        ROOT / "sample" / "crystals" / "stable" / "cif" / "07_Al2O3_alpha_corundum_mp-1143.cif",
+        "alpha-Al2O3 corundum primitive bulk (mp-1143, 10 atoms)",
+    ),
 }
 
 
@@ -169,6 +173,22 @@ def vacancy_case(ctx: Context, out: Path) -> list[list[str]]:
         "--output-dir", out / "vacancy",
         "--vacancy-counts", "1,2",
         "--samples-per-count", "3",
+    )
+    cmd += ctx.mlip_args() if ctx.server else ["--calculator", "none", "--max-steps", "0"]
+    return [cmd]
+
+
+def doped_case(ctx: Context, out: Path) -> list[list[str]]:
+    cmd = py(
+        skill("doped/doped_builder.py"),
+        "--input", path("al2o3_bulk"),
+        "--supercell-matrix", "2,-1,0,-1,2,0,-1,-1,2",
+        "--host-element", "Al",
+        "--dopant-element", "Zn",
+        "--dopant-counts", "1,2",
+        "--placement", "spread",
+        "--export", "cif,vasp",
+        "--output-dir", out / "doped",
     )
     cmd += ctx.mlip_args() if ctx.server else ["--calculator", "none", "--max-steps", "0"]
     return [cmd]
@@ -424,6 +444,9 @@ CASES: list[Case] = [
     Case("vacancy_ceo2_111", "vacancy_landscape", "O vacancies (1, 2) in CeO2(111)",
          ("ceo2_111_slab",), vacancy_case, ("vacancy/structures/*.cif",), min_structures=4,
          fewer=("O", "ceo2_111_slab")),
+    Case("doped_al2o3_zn", "doped", "Zn substitution (1, 2 Al->Zn) in 60-atom near-cubic alpha-Al2O3 bulk",
+         ("al2o3_bulk",), doped_case, ("doped/doped_structures.extxyz",), contains=("Al", "Zn", "O"),
+         min_structures=2, slab=False),
     Case("adsorbate_ceo2_h2o", "adsorbate_landscape", "H2O coverage 1-2 on Ce sites of CeO2(111)",
          ("ceo2_111_slab", "h2o"), adsorbate_case("ceo2_111_slab", "h2o", "Ce"),
          ("adsorbate/structures/*.cif",), contains=("H",), min_structures=2),

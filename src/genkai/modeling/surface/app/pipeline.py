@@ -55,7 +55,7 @@ import json
 import os
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -95,13 +95,14 @@ class StepKind:
 
 
 STEP_KINDS: dict[str, StepKind] = {
-    "amorphous_bulk": StepKind(0, "体相", None, None, "amorphous_bulk", "amorphous_bulk_structures.extxyz", component="substrate"),
+    "amorphous_bulk": StepKind(0, "体相", "crystal", "bulk", "amorphous_bulk", "amorphous_bulk_structures.extxyz", component="substrate"),
     "slab": StepKind(1, "表面", None, None, "surface", "slab.extxyz", component="substrate"),
     "amorphous_slab": StepKind(1, "表面", "amorphous", "amorphous_bulk", "surface", "amorphous_slab_structures.extxyz",
                                component="substrate"),
     "amorphous_surfaces": StepKind(1, "表面", "amorphous", "amorphous_bulk", "surface", "amorphous_surfaces_ranked.extxyz",
                                    component="substrate"),
     "vacancy": StepKind(2, "晶格缺陷", "input", "surface", "surface", "vacancy_structures.extxyz"),
+    "doped": StepKind(2, "晶格缺陷", "input", "any", "same", "doped_structures.extxyz"),
     "ald": StepKind(3, "覆盖层", "surface", "surface", "surface", "ald_structures.extxyz", frozenset({"clean_slab"}),
                     "overlayer", ("bulk",)),
     "amorphous_interface": StepKind(3, "覆盖层", "surface", "surface", "surface", "amorphous_interfaces_ranked.extxyz",
@@ -117,7 +118,7 @@ STEP_KINDS: dict[str, StepKind] = {
     "relax": StepKind(-1, "弛豫", "structures", "any", "same", "relaxed_structures.extxyz"),
 }
 ORDER_TEXT = (
-    "amorphous_bulk → slab/amorphous_slab/amorphous_surfaces → vacancy → "
+    "[doped(体相) →] amorphous_bulk → slab/amorphous_slab/amorphous_surfaces → vacancy/doped → "
     "ald/amorphous_interface → cluster/cluster_search → sam/sam_search → adsorbate（relax 可放在任意一步之后）"
 )
 # Applied when a step does not set them; recorded in the pipeline manifest.
@@ -129,6 +130,12 @@ STEP_DEFAULTS: dict[str, dict[str, str]] = {
     "adsorbate": {"coverage_counts": "1", "patterns": "uniform"},
 }
 VACANCY_WINDOW_KEYS = {"surface_depth", "z_frac_min", "z_frac_max"}
+DOPED_BULK_KEYS = {"supercell", "supercell_matrix", "min_atoms"}
+NEED_LABELS = {
+    "surface": "表面（先用 slab、amorphous_slab 或 amorphous_surfaces）",
+    "amorphous_bulk": "非晶块体（amorphous_bulk）",
+    "bulk": "体相晶体（如 doped 体相掺杂）",
+}
 
 
 class PipelineError(jobs.JobFileError):
@@ -345,16 +352,30 @@ def load_pipeline(path: str | Path, *, config_path: Path | None = None) -> Pipel
         if index == 0:
             if kind.needs is not None and kind.input_key not in mapping:
                 problems.append(f"{prefix}第一步要自己提供 {kind.input_key}（后面的步骤会自动接上一步的结构）")
-            if makes == "same":
+            if method == "doped":
+                next_methods = [
+                    str(s.get("method", "")).strip().lower().replace("-", "_")
+                    for s in raw_steps[1:]
+                    if str(s.get("method", "")).strip().lower().replace("-", "_") != "relax"
+                ]
+                next_needs = STEP_KINDS[next_methods[0]].needs if next_methods and next_methods[0] in STEP_KINDS else None
+                if next_needs == "bulk" or (DOPED_BULK_KEYS & set(mapping) and next_needs != "surface"):
+                    kind = replace(kind, stage=0, stage_name="体相掺杂")
+                    makes = "bulk"
+                else:
+                    makes = "surface"
+            elif makes == "same":
                 makes = "surface"
         else:
+            if method == "doped" and previous is not None and previous.makes in {"bulk", "amorphous_bulk"}:
+                kind = replace(kind, stage=0, stage_name="体相掺杂")
             wired = [key for key in (kind.input_key, *kind.blocked_keys) if key and key in mapping]
             if wired:
                 problems.append(f"{prefix}不要写 {', '.join(wired)}：流水线会把上一步的结构接到 {kind.input_key}")
             if kind.needs is None:
                 problems.append(f"{prefix}{method} 只能是第一步")
             elif previous is not None and kind.needs not in ("any", previous.makes):
-                need = "表面（先用 slab、amorphous_slab 或 amorphous_surfaces）" if kind.needs == "surface" else "非晶块体（amorphous_bulk）"
+                need = NEED_LABELS.get(kind.needs, kind.needs)
                 problems.append(f"{prefix}{method} 需要上一步给出{need}，但上一步 {previous.method} 不是")
             elif (previous_stage is not None and kind.stage >= 0 and kind.stage < previous_stage.kind.stage
                   and allow != "true"):
@@ -367,6 +388,9 @@ def load_pipeline(path: str | Path, *, config_path: Path | None = None) -> Pipel
         if jobs.METHODS[method].requires_mlip and "mlip" not in mapping and mlip:
             mapping["mlip"] = mlip
         defaults_applied: dict[str, str] = {}
+        if method == "amorphous_bulk" and index > 0 and not ({"supercell", "min_atoms"} & set(mapping)):
+            mapping["supercell"] = [1, 1, 1]
+            defaults_applied["supercell"] = "[1, 1, 1]"
         for key, value in STEP_DEFAULTS.get(method, {}).items():
             if method == "vacancy" and VACANCY_WINDOW_KEYS & set(mapping):
                 continue

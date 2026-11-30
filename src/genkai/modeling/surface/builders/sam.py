@@ -49,7 +49,7 @@ from .sites import (
     surface_has_oxygen,
     unwrap_group,
 )
-from ..structure_io import export_frames, label_components, read_molecule, sha256_of, write_frames, write_manifest
+from ..structure_io import export_frames, label_components, read_molecule, sha256_of, solid_mask, write_frames, write_manifest
 from .substrate import (
     Substrate,
     add_substrate_arguments,
@@ -386,40 +386,67 @@ class SamBuilder:
                 f"{settings.binding_mode} needs {self.n_sites} anchor atoms; the group has {len(group.anchor_atoms)}."
             )
         self.bonded_anchors = group.anchor_atoms[:1] if self.single_atom else group.anchor_atoms[: self.n_sites]
-        self.h_policy = self._resolve_h_policy()
-        self.template, self.template_map, self.removed_h = self._deprotonated_template()
         self.site_symbols = list(settings.site_symbols) if settings.site_symbols else default_anchor_symbols(substrate)
         missing = [s for s in self.site_symbols if s not in set(substrate.get_chemical_symbols())]
         if missing:
             raise SamBuildError(f"Site element(s) {', '.join(missing)} are not present in the slab.")
-        self.sites = find_surface_sites(substrate, self.site_symbols, depth=settings.surface_depth)
+        self.surface_depth = float(settings.surface_depth)
+        self.sites = find_surface_sites(substrate, self.site_symbols, depth=self.surface_depth)
         self.site_selection = "exposed and undercoordinated"
         if not self.sites:
             # The reference coordination is the slab maximum; in a slab too thin to have a
             # bulk-like interior (e.g. two CeO2(111) trilayers, every Ce 7-fold) nothing looks
             # undercoordinated, so fall back to exposed atoms and say so.
             self.sites = find_surface_sites(
-                substrate, self.site_symbols, depth=settings.surface_depth, undercoordinated_only=False
+                substrate, self.site_symbols, depth=self.surface_depth, undercoordinated_only=False
             )
             self.site_selection = (
                 "exposed only: no atom is undercoordinated relative to the slab maximum "
                 "(slab may be too thin for a bulk-like reference coordination)"
             )
         if not self.sites:
+            # On corrugated/amorphous oxide slabs a single protruding terminal O (e.g. Ti=O)
+            # can sit >1.5 A above the rest of the surface and push the default depth window
+            # above all exposed surface cations; auto-widen proportionally to the protrusion.
+            solid = solid_mask(substrate)
+            z_solid = np.sort(substrate.positions[solid if solid.any() else slice(None), 2])
+            protrusion = float(z_solid[-1] - z_solid[-min(5, len(z_solid))]) if len(z_solid) >= 5 else 0.0
+            if protrusion > 0.4:
+                widened = round(min(self.surface_depth + protrusion + 0.5, self.surface_depth + 2.5), 2)
+                self.sites = find_surface_sites(substrate, self.site_symbols, depth=widened)
+                if self.sites:
+                    self.surface_depth = widened
+                    self.site_selection = (
+                        f"exposed and undercoordinated (auto-widened surface_depth from "
+                        f"{settings.surface_depth} to {widened} A for corrugated surface)"
+                    )
+                else:
+                    self.sites = find_surface_sites(
+                        substrate, self.site_symbols, depth=widened, undercoordinated_only=False
+                    )
+                    if self.sites:
+                        self.surface_depth = widened
+                        self.site_selection = (
+                            f"exposed only (auto-widened surface_depth from "
+                            f"{settings.surface_depth} to {widened} A for corrugated surface)"
+                        )
+        if not self.sites:
             raise SamBuildError(
                 f"No exposed {'/'.join(self.site_symbols)} atom found in the top {settings.surface_depth} A of the slab."
             )
+        self.h_policy = self._resolve_h_policy()
+        self.template, self.template_map, self.removed_h = self._deprotonated_template()
         self.max_span = settings.max_span if settings.max_span is not None else self._default_span()
         self.groups = self._site_groups()
         self.axis_target = target_axis(settings.tilt_deg, settings.azimuth_deg, substrate.cell.array)
-        self.acceptors = [s.index for s in oxygen_acceptors(substrate, settings.surface_depth)]
+        self.acceptors = [s.index for s in oxygen_acceptors(substrate, self.surface_depth)]
 
     # -- preparation ------------------------------------------------------
 
     def _resolve_h_policy(self) -> str:
         if self.settings.acidic_h != "auto":
             return self.settings.acidic_h
-        return "transfer" if surface_has_oxygen(self.substrate, self.settings.surface_depth) else "remove"
+        return "transfer" if surface_has_oxygen(self.substrate, self.surface_depth) else "remove"
 
     def _deprotonated_template(self) -> tuple[Atoms, list[int], list[tuple[int, int]]]:
         removed = [] if self.h_policy == "keep" else [
