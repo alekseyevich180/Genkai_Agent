@@ -57,3 +57,50 @@ def test_programmatic_adsorbate_run_returns_generated_structures(
     assert result.csv_path.is_file()
     assert result.plot_path.is_file()
     assert result.best_candidate_path.is_file()
+
+
+def test_adsorbate_site_components_preserves_lowercase_labels(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Regression: --site-components must match lowercase component labels (overlayer/cluster)."""
+    from genkai.modeling.surface.structure_io import label_components, write_frames
+
+    monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / ".matplotlib"))
+    slab = Atoms(
+        symbols=["Fe", "Fe", "O", "O", "Sn", "Sn", "O", "O"],
+        positions=[
+            [2.0, 2.0, 1.0],
+            [7.0, 7.0, 1.0],
+            [2.0, 7.0, 1.0],
+            [7.0, 2.0, 1.0],
+            [2.0, 2.0, 4.0],
+            [7.0, 7.0, 4.0],
+            [2.0, 7.0, 3.8],
+            [7.0, 2.0, 3.8],
+        ],
+        cell=[10.0, 10.0, 20.0],
+        pbc=[True, True, False],
+    )
+    label_components(slab, "substrate", range(4))
+    label_components(slab, "overlayer", range(4, 8))
+    surface_path = write_frames(tmp_path / "decorated.extxyz", [slab])
+    molecule_path = tmp_path / "H2.xyz"
+    write(molecule_path, Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]]))
+
+    result = adsorbate.run_adsorbate_landscape(
+        adsorbate.AdsorbateLandscapeConfig(
+            surface=surface_path,
+            molecule=molecule_path,
+            output_dir=tmp_path / "ads_overlayer",
+            site_symbols="Sn",
+            site_components="overlayer",
+            coverage_counts="1",
+            patterns="uniform",
+            n_trials_single=1,
+            calculator="none",
+            max_steps=0,
+            seed=42,
+        )
+    )
+    assert len(result.structure_paths) == 1
+    assert result.best_candidate_path.is_file()

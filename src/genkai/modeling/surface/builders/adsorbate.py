@@ -786,7 +786,11 @@ def run_adsorbate_landscape(
         site_symbols = auto_site_symbols(slab)
         print(f"Site symbols (auto: exposed surface cations, else exposed surface atoms): {', '.join(site_symbols)}")
     molecule, molecule_source = load_molecule(args.molecule)
-    site_components = parse_symbols(args.site_components) if args.site_components else None
+    site_components = (
+        [item.strip().lower() for item in args.site_components.split(",") if item.strip()]
+        if args.site_components
+        else None
+    )
     site_indices = get_surface_sites(
         slab, site_symbols, args.site_z_tolerance, args.max_sites, site_components=site_components
     )
