@@ -156,20 +156,53 @@ def build_calculator(
     return calc
 
 
-def relax(atoms: Atoms, calculator: Calculator, *, fmax: float = 0.05, steps: int = 200, cell: bool = False) -> float:
-    """LBFGS relaxation in place (FixAtoms honoured); ``cell=True`` also relaxes the cell."""
+def _max_force(atoms: Atoms) -> float:
+    if len(atoms) == 0:
+        return 0.0
+    forces = atoms.get_forces()
+    return float(np.linalg.norm(forces, axis=1).max())
+
+
+def relax_with_stats(
+    atoms: Atoms,
+    calculator: Calculator,
+    *,
+    fmax: float = 0.05,
+    steps: int = 200,
+    cell: bool = False,
+) -> dict[str, Any]:
+    """LBFGS relaxation in place (FixAtoms honoured); return energy, max force, step count and convergence."""
     from ase.optimize import LBFGS
 
     sanitize_atoms_info(atoms)
     atoms.calc = calculator
-    if steps > 0 and not isinstance(calculator, ContactMockCalculator):  # the mock has zero forces and no stress
+    n_steps = 0
+    converged = True
+    is_contact_mock = isinstance(calculator, ContactMockCalculator)
+    if steps > 0 and not is_contact_mock:  # the mock has zero forces and no stress
+        target = atoms
         if cell:
             from ase.filters import FrechetCellFilter
 
-            LBFGS(FrechetCellFilter(atoms), logfile=None).run(fmax=fmax, steps=steps)
-        else:
-            LBFGS(atoms, logfile=None).run(fmax=fmax, steps=steps)
-    return float(atoms.get_potential_energy())
+            target = FrechetCellFilter(atoms)
+        opt = LBFGS(target, logfile=None)
+        converged = bool(opt.run(fmax=fmax, steps=steps))
+        n_steps = int(getattr(opt, "nsteps", 0))
+    energy = float(atoms.get_potential_energy())
+    max_force = 0.0 if is_contact_mock else _max_force(atoms)
+    if steps > 0 and not is_contact_mock:
+        converged = converged or (max_force <= fmax * 1.0001)
+    return {
+        "energy_eV": energy,
+        "max_force_eV_A": round(max_force, 5),
+        "n_steps": n_steps,
+        "converged": bool(converged),
+    }
+
+
+def relax(atoms: Atoms, calculator: Calculator, *, fmax: float = 0.05, steps: int = 200, cell: bool = False) -> float:
+    """LBFGS relaxation in place (FixAtoms honoured); ``cell=True`` also relaxes the cell."""
+    return float(relax_with_stats(atoms, calculator, fmax=fmax, steps=steps, cell=cell)["energy_eV"])
 
 
 def anneal(atoms: Atoms, calculator: Calculator, *, temperature: float, steps: int, timestep_fs: float = 1.0, seed: int = 0) -> None:

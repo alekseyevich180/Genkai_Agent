@@ -339,6 +339,8 @@ def prepare_substrate(
             "selected_termination": manifest["selected_termination"],
             "energy_model": energy_model,
             "constraints_source": "slab_generator",
+            "in_plane_reduced": bool(manifest["slab"].get("in_plane_reduced", False)),
+            "orthogonalized_ab": bool(manifest["slab"].get("orthogonalized_ab", False)),
         }
 
     if repeat_xy is not None:
@@ -349,6 +351,7 @@ def prepare_substrate(
     record["n_fixed"] = len(fixed_indices(atoms))
     record["surface_area_A2"] = round(surface_area(atoms), 4)
     record["lateral_widths_A"] = [round(width, 4) for width in lateral_widths(atoms)]
+    record["gamma_deg"] = round(float(atoms.cell.angles()[2]), 3) if atoms.cell.rank == 3 else None
     return Substrate(atoms=atoms, record=record, warnings=warnings)
 
 
@@ -405,6 +408,22 @@ def add_substrate_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--fixed-fraction", type=float, default=0.5)
     parser.add_argument("--fixed-layers", type=int, default=None)
     parser.add_argument("--repeat-xy", default=None, help="Repeat the slab in-plane, e.g. 2,2.")
+    parser.add_argument(
+        "--no-reduce-in-plane",
+        action="store_true",
+        help="Disable default 2D Gauss in-plane lattice reduction when cutting --bulk.",
+    )
+    parser.add_argument(
+        "--orthogonalize-ab",
+        action="store_true",
+        help="Search a near-orthogonal 2D supercell (gamma near 90 deg) when cutting --bulk.",
+    )
+    parser.add_argument(
+        "--slab-max-atoms",
+        type=int,
+        default=None,
+        help="Abort if the slab cut from --bulk exceeds this atom count.",
+    )
 
 
 def substrate_from_args(args: argparse.Namespace) -> Substrate:
@@ -417,6 +436,9 @@ def substrate_from_args(args: argparse.Namespace) -> Substrate:
         min_lateral_size=args.min_lateral_size,
         fixed_fraction=args.fixed_fraction,
         fixed_layers=args.fixed_layers,
+        reduce_in_plane=not bool(getattr(args, "no_reduce_in_plane", False)),
+        orthogonalize_ab=bool(getattr(args, "orthogonalize_ab", False)),
+        max_atoms=getattr(args, "slab_max_atoms", None),
     )
     return prepare_substrate(
         surface=args.surface,

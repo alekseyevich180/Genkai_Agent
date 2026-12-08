@@ -26,8 +26,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import difflib
+import hashlib
 import importlib
 import io
+import json
 import locale
 import os
 import platform
@@ -44,12 +46,21 @@ from typing import Any, Iterable, TextIO
 
 import yaml
 
-from ..mlip.mlip_config import MlipConfigError, MlipProfile, find_config, load_config, probe_profile
+from ..mlip.mlip_config import (
+    SYSTEM_TYPES,
+    MlipConfigError,
+    MlipProfile,
+    find_config,
+    load_config,
+    normalize_system_type,
+    physical_suitability_advisory,
+    probe_profile,
+)
 
 PROG = "genkai-surface"
 STRUCTURE_ONLY_NOTE = "只生成未弛豫的结构，没有计算能量（calculator 固定为 none）。"
 UNSET_STRINGS = {"", "null", "Null", "NULL", "~"}
-JOB_KEYS = ("method", "output", "description", "mlip", "config")
+JOB_KEYS = ("method", "output", "description", "mlip", "config", "system_type")
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +143,9 @@ SUBSTRATE_OPTIONS = (
     Option("repeat_xy", "--repeat-xy", "ints", "面内扩胞倍数，如 [2, 2]（写了就不再按 min_lateral_size 自动扩胞）", length=2),
     FIXED_FRACTION,
     Option("fixed_layers", "--fixed-layers", "int", "改为固定底部这么多层原子"),
+    Option("no_reduce_in_plane", "--no-reduce-in-plane", "bool", "从 bulk 切面时禁用默认二维面内晶胞约化"),
+    Option("orthogonalize_ab", "--orthogonalize-ab", "bool", "从 bulk 切面时搜索近似正交的二维超胞（gamma 接近 90°）"),
+    Option("slab_max_atoms", "--slab-max-atoms", "int", "从 bulk 切出的基底 slab 原子数上限，超出时报错中止"),
 )
 SUBSTRATE_GROUP = Group(("bulk", "surface"), "one", "基底：bulk（块体，自动切面）与 surface（已有 slab）二选一")
 
@@ -163,6 +177,9 @@ _register(Method(
         Option("slab_position", "--slab-position", "str", "bottom：slab 放在晶胞底部、真空在上方；center：两侧都有真空"),
         Option("bottom_margin", "--bottom-margin", "float", "slab 放在底部时，最低原子与晶胞底面的间距（Å）"),
         Option("miller_basis", "--miller-basis", "str", "晶面指数参照的晶胞：auto、conventional（常规晶胞）或 input（输入晶胞）"),
+        Option("no_reduce_in_plane", "--no-reduce-in-plane", "bool", "禁用默认二维面内晶胞约化（保留原斜晶胞）"),
+        Option("orthogonalize_ab", "--orthogonalize-ab", "bool", "扩胞时搜索近似正交的二维超胞（gamma 接近 90°）"),
+        Option("max_atoms", "--max-atoms", "int", "超胞原子数上限，超出时报错中止"),
     ),
     output_flag="--output-dir",
     outputs=("slab.extxyz",),
@@ -656,6 +673,9 @@ class Job:
     description: str | None = None
     profile: MlipProfile | None = None
     runtime_info: dict[str, Any] = field(default_factory=dict)
+    mlip_route_note: str | None = None
+    system_type: str = "auto"
+    route_context_method: str | None = None
 
     @property
     def calculator(self) -> str:
@@ -692,6 +712,8 @@ class JobResult:
     files: list[FileCheck] = field(default_factory=list)
     manifest: Path | None = None
     cuda_oom: bool = False
+    resumed: bool = False
+    method_warnings: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -722,12 +744,21 @@ def _load_documents(path: Path) -> list[tuple[int | None, Any]]:
     if "pipeline" in data:
         raise JobFileError(path, [f"这是流水线文件；请用 `{PROG} check` 或 `{PROG} run`（会自动识别），不要按普通任务读取"])
     if "jobs" in data:
-        extra = sorted(set(data) - {"jobs"})
+        extra = sorted(set(data) - {"jobs", "system_type"})
         if extra:
-            raise JobFileError(path, [f"使用 jobs 列表时，顶层只能有 jobs，多出了：{', '.join(extra)}"])
+            raise JobFileError(path, [f"使用 jobs 列表时，顶层只能有 jobs 和可选 system_type，多出了：{', '.join(extra)}"])
         jobs = data["jobs"]
         if not isinstance(jobs, list) or not jobs or not all(isinstance(item, dict) for item in jobs):
             raise JobFileError(path, ["jobs 需要是任务列表，每一项以 “- method: ...” 开头"])
+        top_system_type = data.get("system_type")
+        if top_system_type is not None:
+            merged: list[tuple[int | None, Any]] = []
+            for idx, item in enumerate(jobs):
+                if "system_type" not in item and "system-type" not in item:
+                    merged.append((idx, {"system_type": top_system_type, **item}))
+                else:
+                    merged.append((idx, item))
+            return merged
         return list(enumerate(jobs))
     return [(None, data)]
 
@@ -824,7 +855,13 @@ def _default_output(source: Path, index: int | None, method: str) -> Path:
 
 
 def _parse_job(
-    source: Path, index: int | None, mapping: dict[str, Any], config_path: Path | None = None,
+    source: Path,
+    index: int | None,
+    mapping: dict[str, Any],
+    config_path: Path | None = None,
+    *,
+    route_overrides: dict[str, str] | None = None,
+    context_method: str | None = None,
 ) -> tuple[Job | None, list[str]]:
     problems: list[str] = []
     data = {str(key).strip().replace("-", "_"): value for key, value in mapping.items()}
@@ -842,10 +879,18 @@ def _parse_job(
         return None, [f"未知的方法 {method_name!r}{hint}（可用：{', '.join(METHODS)}）"]
 
     base = source.parent
+    system_type = "auto"
+    raw_system_type = data.get("system_type")
+    if not _unset(raw_system_type):
+        try:
+            system_type = normalize_system_type(raw_system_type)
+        except ValueError as exc:
+            problems.append(str(exc))
     profile = None
+    route_note: str | None = None
     selection = data.get("mlip", "default" if method.requires_mlip else "none")
     if not isinstance(selection, str):
-        problems.append("mlip 需要配置名称，例如 mace、uma、default 或 none。")
+        problems.append("mlip 需要配置名称，例如 mace、uma、default、auto 或 none。")
     elif selection.strip().lower() not in {"none", "null", "", "~"}:
         if method.calculator_flag is None:
             problems.append(f"{method.name} 是几何生成方法；请使用 sam_search、amorphous_surfaces、amorphous_interface 或 cluster_search 进行能量筛选。")
@@ -857,11 +902,18 @@ def _parse_job(
                 else:
                     explicit = (base / Path(os.path.expanduser(data["config"]))).absolute()
             try:
-                profile = load_config(find_config(source, explicit)).select(selection.strip())
+                cfg = load_config(find_config(source, explicit))
+                profile, route_note = cfg.select_for_method(
+                    method.name,
+                    selection.strip(),
+                    system_type=system_type,
+                    route_overrides=route_overrides,
+                    context_method=context_method,
+                )
             except MlipConfigError as exc:
                 problems.append(str(exc))
     elif method.requires_mlip:
-        problems.append(f"{method.name} 需要 MLIP 配置；请填写 mlip: default 或已配置的名称。")
+        problems.append(f"{method.name} 需要 MLIP 配置；请填写 mlip: default、auto 或已配置的名称。")
     values: dict[str, Any] = {}
     raw: dict[str, Any] = {}
     for key, value in data.items():
@@ -909,7 +961,10 @@ def _parse_job(
         return None, problems
     if SAMPLER.key in method.keys and SAMPLER.key not in values:
         values[SAMPLER.key] = option_default(method, SAMPLER)
-    job = Job(source, index, method, values, raw, output, description, profile)
+    job = Job(
+        source, index, method, values, raw, output, description, profile,
+        mlip_route_note=route_note, system_type=system_type, route_context_method=context_method,
+    )
     parser_problem = _parser_problem(job)
     if parser_problem:
         return None, [f"参数检查未通过：{parser_problem}"]
@@ -1062,14 +1117,15 @@ def render_template(name: str) -> str:
         f"# Genkai 表面建模任务文件：{method.title}",
         f"# {method.summary}",
         "#",
-        f"# 检查：{PROG} check 本文件      运行：{PROG} run 本文件",
+        f"# 检查：{PROG} check 本文件      运行：{PROG} run 本文件（断点续跑加 --resume）",
         "# 规则：相对路径以本文件所在目录为准；Windows 路径用正斜杠 /（或单引号括起来）；",
         "#       晶面写成带引号的字符串（\"110\"）或列表（[1, 1, 0]）；去掉行首的 # 让该行生效。",
-        "# mlip 选择 genkai.yaml 中的环境和模型；none 只生成结构。",
+        "# mlip 选择 genkai.yaml 中的配置名，default 用默认配置，auto 按方法自动路由；none 只生成结构。",
         "",
         f"method: {method.name}",
-        f"mlip: {'default' if method.requires_mlip else 'none'}  # 改为 mace、uma 或配置中的名称即可接入 MLIP",
-        f"output: runs/{method.name}          # 输出目录（相对本文件）；目录必须是空的，除非 run 时加 --overwrite",
+        f"mlip: {'default' if method.requires_mlip else 'none'}  # 可改为 auto、default、mace、uma 或 genkai.yaml 中的配置名",
+        f"# system_type: auto  # 体系类型（配合 mlip: auto）：{' | '.join(SYSTEM_TYPES)}",
+        f"output: runs/{method.name}          # 输出目录（相对本文件）；目录已有内容时加 --resume 或 --overwrite",
         "# description: 备注，会记进 manifest.json",
         "",
         "# ---- 必填 ----",
@@ -1129,7 +1185,7 @@ def describe_method(name: str, stream: TextIO = sys.stdout) -> None:
     method = METHODS[name]
     print(f"{method.name}：{method.title}\n{method.summary}\n", file=stream)
     if method.calculator_flag:
-        print("  mlip                 genkai.yaml 中的配置名称；default 使用默认配置。\n", file=stream)
+        print("  mlip                 genkai.yaml 中的配置名称；default 使用默认配置，auto 按方法自动路由。\n", file=stream)
     grouped = {key: group for group in method.groups for key in group.keys}
     for option in method.options:
         if option.required:
@@ -1175,6 +1231,208 @@ def _environment() -> dict[str, str]:
 
 def _directory_has_content(path: Path) -> bool:
     return path.is_dir() and any(path.iterdir())
+
+
+def job_physical_advisory(job: Job) -> str | None:
+    """Return a non-blocking physical-suitability advisory when a UMA task head mismatches the method."""
+    if job.profile is None:
+        return None
+    try:
+        cfg = load_config(job.profile.config_path)
+    except MlipConfigError:
+        cfg = None
+    return physical_suitability_advisory(
+        job.method.name,
+        job.profile,
+        cfg,
+        include_d3=bool(job.values.get("include_d3", False)),
+        system_type=job.system_type,
+        context_method=job.route_context_method,
+    )
+
+
+def job_fingerprint(job: Job) -> str:
+    """Stable SHA-256 fingerprint of a job's method, parameters, MLIP settings and existing inputs."""
+    from genkai.modeling.surface.structure_io import json_ready, sha256_of
+
+    profile_payload = None
+    if job.profile is not None:
+        profile_payload = {
+            "name": job.profile.name,
+            "backend": job.profile.backend,
+            "model": job.profile.model,
+            "checkpoint": job.profile.checkpoint,
+            "task": job.profile.task if job.profile.backend == "uma" else None,
+            "dtype": job.profile.dtype if job.profile.backend == "mace" else None,
+            "device": job.profile.device,
+            "settings": dict(job.profile.settings),
+        }
+    inputs_payload = [
+        {
+            "key": key,
+            "path": path.as_posix(),
+            "sha256": sha256_of(path) if path.is_file() else None,
+        }
+        for key, path in sorted(job.input_paths(), key=lambda item: item[0])
+    ]
+    payload = {
+        "method": job.method.name,
+        "parameters": json_ready(job.values),
+        "locked": [a for a in build_argv(job) if a in job.method.locked],
+        "profile": profile_payload,
+        "inputs": inputs_payload,
+    }
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _collect_method_warnings(job: Job, since: float = 0.0) -> tuple[list[str], list[str]]:
+    """Inspect method-specific manifests in ``job.output`` and return (escalated_warnings, all_method_warnings)."""
+    escalated: list[str] = []
+    all_warnings: list[str] = []
+    real_mlip = job.profile is not None
+
+    def _read_manifest(name: str) -> dict[str, Any] | None:
+        path = job.output / name
+        if not path.is_file():
+            return None
+        if since > 0.0 and path.stat().st_mtime < since - 1.0:
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    # 1. amorphous_bulk: melt RMS insufficient, non-convergence, energy <= crystal, clash, density.
+    ab = _read_manifest("amorphous_bulk_manifest.json")
+    if ab is not None:
+        for msg in ab.get("validation", {}).get("warnings", []) or []:
+            text = f"amorphous_bulk: {msg}"
+            all_warnings.append(text)
+            if real_mlip:
+                escalated.append(text)
+
+    # 2. relax: unconverged frames on real calculator.
+    rx = _read_manifest("relax_manifest.json")
+    if rx is not None:
+        not_conv = rx.get("validation", {}).get("not_converged", []) or []
+        if not_conv:
+            text = f"relax: 第 {not_conv} 帧未在步数上限内收敛至 fmax={rx.get('settings', {}).get('fmax')} eV/Å"
+            all_warnings.append(text)
+            if real_mlip:
+                escalated.append(text)
+
+    # 3. sam_search: binding lost or unconverged relaxation on real calculator.
+    ss = _read_manifest("sam_search_manifest.json")
+    if ss is not None:
+        for msg in ss.get("validation", {}).get("warnings", []) or []:
+            text = f"sam_search: {msg}"
+            all_warnings.append(text)
+            if real_mlip:
+                escalated.append(text)
+
+    # 4. amorphous_surfaces / amorphous_interface: unconverged relaxation on real calculator.
+    for fname, tag in (
+        ("amorphous_surfaces_manifest.json", "amorphous_surfaces"),
+        ("amorphous_interfaces_manifest.json", "amorphous_interface"),
+    ):
+        am = _read_manifest(fname)
+        if am is not None:
+            for msg in am.get("validation", {}).get("warnings", []) or []:
+                text = f"{tag}: {msg}"
+                all_warnings.append(text)
+                if real_mlip:
+                    escalated.append(text)
+
+    # 5. cluster_search: detached or morphology filter failed.
+    cs = _read_manifest("cluster_search_manifest.json")
+    if cs is not None:
+        for msg in cs.get("validation", {}).get("warnings", []) or []:
+            text = f"cluster_search: {msg}"
+            all_warnings.append(text)
+            escalated.append(text)
+
+    # 6. slab: record validation warnings (polar_termination, large_slab, thin_vacuum) for visibility.
+    sl = _read_manifest("slab_manifest.json")
+    if sl is not None:
+        for item in sl.get("validation", {}).get("warnings", []) or []:
+            if isinstance(item, dict):
+                code = item.get("code", "slab")
+                msg = item.get("message", "")
+                all_warnings.append(f"slab[{code}]: {msg}")
+
+    return escalated, all_warnings
+
+
+def can_resume_job(job: Job) -> tuple[bool, JobResult | None, str]:
+    """Check whether ``job.output`` holds a valid completed run matching ``job`` that can be reused."""
+    from genkai.modeling.surface.structure_io import json_ready, sha256_of
+
+    manifest_path = job.output / "manifest.json"
+    if not manifest_path.is_file():
+        return False, None, "no manifest"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, None, "unreadable manifest"
+    stages = manifest.get("stages")
+    if not isinstance(stages, list) or not stages:
+        return False, None, "no stage records"
+    stage = stages[-1]
+    stage_meta = stage.get("metadata") or {}
+    prev_status = stage_meta.get("status")
+    if prev_status not in {"PASS", "WARN"}:
+        return False, None, f"previous status={prev_status}"
+
+    # Verify inputs exist and match fingerprint (or legacy metadata fallback).
+    missing_inputs = [key for key, path in job.input_paths() if not path.is_file()]
+    if missing_inputs:
+        return False, None, f"missing inputs: {', '.join(missing_inputs)}"
+
+    current_fp = job_fingerprint(job)
+    saved_fp = stage_meta.get("job_fingerprint")
+    if saved_fp is not None:
+        if saved_fp != current_fp:
+            return False, None, "job configuration or input changed"
+    else:
+        # Backward-compatible check for manifests produced before job_fingerprint existed.
+        meta = manifest.get("metadata") or {}
+        if meta.get("method") != job.method.name or meta.get("calculator") != job.calculator:
+            return False, None, "method or calculator mismatch"
+        if stage_meta.get("parameters") != json_ready(job.values):
+            return False, None, "parameters changed"
+        saved_inputs = {
+            item.get("key"): item.get("sha256")
+            for item in (stage_meta.get("inputs") or [])
+            if isinstance(item, dict)
+        }
+        current_inputs = {key: sha256_of(path) for key, path in job.input_paths()}
+        if saved_inputs != current_inputs:
+            return False, None, "input checksum changed"
+
+    # Verify recorded artifacts still exist and output files remain readable.
+    for artifact in manifest.get("artifacts") or []:
+        rel = artifact.get("path") if isinstance(artifact, dict) else None
+        if rel and not (job.output / rel).is_file():
+            return False, None, f"missing output artifact {rel}"
+    check_status, check_messages, checks, _ = _check_outputs(job, since=0.0)
+    if check_status == "FAIL":
+        return False, None, "output verification failed"
+
+    method_warnings = list(stage_meta.get("method_warnings") or [])
+    final_status = "WARN" if ("WARN" in {prev_status, check_status}) else "PASS"
+    res = JobResult(
+        job=job,
+        status=final_status,
+        seconds=0.0,
+        messages=check_messages,
+        files=checks,
+        manifest=manifest_path,
+        resumed=True,
+        method_warnings=method_warnings,
+    )
+    return True, res, "resumed"
 
 
 def _check_outputs(job: Job, since: float = 0.0) -> tuple[str, list[str], list[FileCheck], list[dict[str, Any]]]:
@@ -1231,6 +1489,8 @@ def _check_outputs(job: Job, since: float = 0.0) -> tuple[str, list[str], list[F
 
 def _write_resolved_job(job: Job) -> Path:
     data: dict[str, Any] = {"method": job.method.name}
+    if job.system_type != "auto":
+        data["system_type"] = job.system_type
     if job.profile:
         data["mlip"] = job.profile.name
         data["config"] = str(job.profile.config_path)
@@ -1285,6 +1545,7 @@ def _write_manifest(
     manifest = RunManifest(run_id=run_id, metadata=json_ready({
         "tool": PROG,
         "method": job.method.name,
+        "system_type": job.system_type,
         "job_file": job.source.as_posix(),
         "description": job.description,
         "mode": mode,
@@ -1346,14 +1607,29 @@ def _write_manifest(
             "log": "run.log",
             "resolved_job": "job_resolved.yaml",
             "status": result.status,
+            "job_fingerprint": job_fingerprint(job),
+            "method_warnings": list(result.method_warnings),
             "notes": [] if calculating else list(job.method.notes),
         }),
     ))
     return save_manifest(job.output, manifest)
 
 
-def run_job(job: Job, *, overwrite: bool = False, quiet: bool = False, stream: TextIO = sys.stdout) -> JobResult:
-    """Run one job; restart it once with the configured UMA profile after a CUDA OOM."""
+def run_job(
+    job: Job,
+    *,
+    overwrite: bool = False,
+    resume: bool = False,
+    quiet: bool = False,
+    stream: TextIO = sys.stdout,
+) -> JobResult:
+    """Run one job; skip when ``resume=True`` and a matching PASS/WARN result already exists."""
+    if resume:
+        ok, cached, _ = can_resume_job(job)
+        if ok and cached is not None:
+            print(f"    [续跑跳过] 已完成且配置与输入未变，复用已有结果（原状态 {cached.status}）", file=stream, flush=True)
+            return cached
+        overwrite = True
     result = _run_job(job, overwrite=overwrite, quiet=quiet, stream=stream)
     profile = job.profile
     if not result.cuda_oom or profile is None or profile.oom_fallback is None:
@@ -1440,7 +1716,14 @@ def _run_job(job: Job, *, overwrite: bool, quiet: bool, stream: TextIO,
                                           records=[], oom_fallback=oom_fallback)
         return result
     status, messages, checks, records = _check_outputs(job, since=started_wall)
-    result = JobResult(job, status, seconds, messages, checks)
+    method_warnings: list[str] = []
+    if status != "FAIL":
+        escalated, method_warnings = _collect_method_warnings(job, since=started_wall)
+        if escalated:
+            if status == "PASS":
+                status = "WARN"
+            messages.extend(escalated)
+    result = JobResult(job, status, seconds, messages, checks, method_warnings=method_warnings)
     result.manifest = _write_manifest(
         job, result, command=command, exit_code=exit_code, started_at=started_at, records=records if status != "FAIL" else [],
         oom_fallback=oom_fallback,
@@ -1487,7 +1770,8 @@ def _load_all(paths: Iterable[Path], stream: TextIO, config_path: Path | None = 
 
 
 def _print_result(result: JobResult, stream: TextIO) -> None:
-    print(f"    结果：{result.status}，用时 {result.seconds} s", file=stream)
+    suffix = "（续跑复用）" if result.resumed else ""
+    print(f"    结果：{result.status}{suffix}，用时 {result.seconds} s", file=stream)
     if result.files:
         name_width = max(12, *(_width(check.name) for check in result.files)) + 2
         header = [("结构文件", name_width, False), ("帧数", 6, True), ("原子数", 12, True),
@@ -1565,8 +1849,15 @@ def _check_jobs(paths: list[Path], stream: TextIO, *, config_path: Path | None =
         print(f"[{state}] {job.label} -> {job.output}", file=stream)
         for line in absent:
             print(line, file=stream)
+        if job.system_type != "auto":
+            print(f"    体系类型：{job.system_type}", file=stream)
+        if job.mlip_route_note:
+            print(f"    MLIP 路由：{job.mlip_route_note}", file=stream)
+        advisory = job_physical_advisory(job)
+        if advisory:
+            print(f"    {advisory}", file=stream)
         if _directory_has_content(job.output):
-            print("    注意：输出目录已有内容，运行时需要加 --overwrite 或换一个 output", file=stream)
+            print("    注意：输出目录已有内容，运行时需要加 --overwrite、--resume 或换一个 output", file=stream)
         print(f"    将运行：{job.method.module} {display_command(build_argv(job))}", file=stream)
         planned.append(job.output)
     if missing:
@@ -1576,7 +1867,15 @@ def _check_jobs(paths: list[Path], stream: TextIO, *, config_path: Path | None =
     return 0
 
 
-def command_run(paths: list[Path], *, overwrite: bool, quiet: bool, stream: TextIO, config_path: Path | None = None) -> int:
+def command_run(
+    paths: list[Path],
+    *,
+    overwrite: bool,
+    quiet: bool,
+    stream: TextIO,
+    config_path: Path | None = None,
+    resume: bool = False,
+) -> int:
     job_paths, pipeline_paths = _split_pipelines(paths)
     code = 0
     if pipeline_paths:
@@ -1587,14 +1886,24 @@ def command_run(paths: list[Path], *, overwrite: bool, quiet: bool, stream: Text
             print("没有运行任何流水线。请先修改流水线文件（可用 check 命令检查）。", file=stream)
             code = 2
         else:
-            code = max((pipeline.run_pipeline(p, overwrite=overwrite, quiet=quiet, stream=stream) for p in loaded),
-                       default=0)
+            code = max(
+                (pipeline.run_pipeline(p, overwrite=overwrite, resume=resume, quiet=quiet, stream=stream) for p in loaded),
+                default=0,
+            )
         if not job_paths:
             return code
-    return max(code, _run_jobs(job_paths, overwrite=overwrite, quiet=quiet, stream=stream, config_path=config_path))
+    return max(code, _run_jobs(job_paths, overwrite=overwrite, resume=resume, quiet=quiet, stream=stream, config_path=config_path))
 
 
-def _run_jobs(paths: list[Path], *, overwrite: bool, quiet: bool, stream: TextIO, config_path: Path | None = None) -> int:
+def _run_jobs(
+    paths: list[Path],
+    *,
+    overwrite: bool,
+    quiet: bool,
+    stream: TextIO,
+    config_path: Path | None = None,
+    resume: bool = False,
+) -> int:
     jobs = _load_all(paths, stream, config_path)
     if jobs is None:
         print("没有运行任何任务。请先修改任务文件（可用 check 命令检查）。", file=stream)
@@ -1607,7 +1916,7 @@ def _run_jobs(paths: list[Path], *, overwrite: bool, quiet: bool, stream: TextIO
         if job.source in failed_sources:
             result = JobResult(job, "SKIP", messages=["同一任务文件里前面的任务失败，跳过"])
         else:
-            result = run_job(job, overwrite=overwrite, quiet=quiet, stream=stream)
+            result = run_job(job, overwrite=overwrite, resume=resume, quiet=quiet, stream=stream)
         if result.status == "FAIL":
             failed_sources.add(job.source)
         _print_result(result, stream)
@@ -1615,21 +1924,24 @@ def _run_jobs(paths: list[Path], *, overwrite: bool, quiet: bool, stream: TextIO
     counts = {status: sum(r.status == status for r in results) for status in ("PASS", "WARN", "FAIL", "SKIP")}
     print("\n== 汇总", file=stream)
     for result in results:
-        print(f"    {result.status:<5s} {result.job.label}  {result.job.output}", file=stream)
+        tag = " [resume]" if result.resumed else ""
+        print(f"    {result.status:<5s} {result.job.label}  {result.job.output}{tag}", file=stream)
     print(f"PASS {counts['PASS']}  WARN {counts['WARN']}  FAIL {counts['FAIL']}  SKIP {counts['SKIP']}", file=stream)
     return 1 if counts["FAIL"] or counts["SKIP"] else 0
 
 
 EPILOG = f"""\
 示例：
-  {PROG} methods                       列出可用的建模方法
-  {PROG} methods sam                   查看 SAM 的全部参数
-  {PROG} template sam -o sam_job.yaml  生成 SAM 任务文件模板，修改后：
-  {PROG} check sam_job.yaml            只检查，不运行
-  {PROG} run sam_job.yaml              运行；结果在任务文件里写的 output 目录
-  {PROG} random -n 6 --seed 1          从 sample/ 结构库随机生成 6 个流水线到 random_jobs/
+  {PROG} methods                             列出可用的建模方法
+  {PROG} methods sam                         查看 SAM 的全部参数
+  {PROG} template sam -o sam_job.yaml        生成 SAM 任务文件模板，修改后：
+  {PROG} check sam_job.yaml                  只检查参数、MLIP 环境与物理提示，不运行
+  {PROG} run sam_job.yaml                    运行；结果在任务文件里写的 output 目录
+  {PROG} run --resume pipeline.yaml          断点续跑，自动跳过已完成且输入未变的步骤
+  {PROG} report runs/my_run --copy-structures 汇总最优结构、物理指标、告警并渲染顶视/侧视图
+  {PROG} random -n 6 --seed 1                从 sample/ 结构库随机生成 6 个流水线到 random_jobs/
 
-原有任务不设置 mlip 时只生成结构；能量筛选通过 genkai.yaml 选择已经安装的 MLIP。
+原有任务不设置 mlip 时只生成结构；能量筛选通过 genkai.yaml（支持 routes 与 mlip: auto）选择已安装的 MLIP。
 """
 
 
@@ -1664,7 +1976,14 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("job_files", nargs="+", type=Path, metavar="任务文件")
     run.add_argument("--config", type=Path, help="MLIP 配置文件（默认自动查找 genkai.yaml）")
     run.add_argument("--overwrite", action="store_true", help="允许写入已有内容的输出目录（旧文件不会被删除）")
+    run.add_argument("--resume", action="store_true", help="断点续跑：自动跳过已完成且配置与输入未变的步骤")
     run.add_argument("--quiet", action="store_true", help="不显示方法本身的运行输出（仍写入 run.log）")
+    rep = commands.add_parser("report", help="汇总某个运行目录的各阶段最优结构、物理指标、告警并生成预览图与 REPORT.md")
+    rep.add_argument("run_dir", type=Path, metavar="运行目录", help="流水线、串行链或单任务输出目录")
+    rep.add_argument("-o", "--output", type=Path, default=None, help="报告输出目录（默认写入 <运行目录>/report）")
+    rep.add_argument("--copy-structures", action="store_true", help="将各阶段最优结构与能量图统一复制到报告目录的 structures/ 下")
+    rep.add_argument("--no-plots", action="store_true", help="不渲染结构顶视/侧视预览图")
+    rep.add_argument("--json", action="store_true", help="在标准输出打印结构化 JSON 汇总")
     return parser
 
 
@@ -1717,8 +2036,26 @@ def main(argv: list[str] | None = None) -> int:
         return run_random(args, stream)
     if args.command == "check":
         return command_check(args.job_files, stream, config_path=args.config)
+    if args.command == "report":
+        from .report import run_report
+
+        return run_report(
+            args.run_dir,
+            output_dir=args.output,
+            copy_structures=args.copy_structures,
+            render_plots=not args.no_plots,
+            emit_json=args.json,
+            stream=stream,
+        )
     try:
-        return command_run(args.job_files, overwrite=args.overwrite, quiet=args.quiet, stream=stream, config_path=args.config)
+        return command_run(
+            args.job_files,
+            overwrite=args.overwrite,
+            resume=args.resume,
+            quiet=args.quiet,
+            stream=stream,
+            config_path=args.config,
+        )
     except KeyboardInterrupt:
         print(file=stream)
         print("已中断；当前任务的输出目录里保留了 run.log 和 manifest.json。", file=stream)

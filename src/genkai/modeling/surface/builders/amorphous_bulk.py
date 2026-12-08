@@ -42,7 +42,7 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.data import atomic_numbers, covalent_radii
 
-from ..mlip.calculators import CALCULATORS, add_mace_arguments, build_calculator, evidence_for, relax
+from ..mlip.calculators import CALCULATORS, add_mace_arguments, build_calculator, evidence_for, relax, relax_with_stats
 from ..structure_io import CLASH_RATIO, export_frames, frame_metrics, read_structure, sha256_of, write_frames, write_manifest
 from .amorphous_overlayer import OverlayerBuildError, check_amorphous_bulk, density_g_cm3
 from .substrate import parse_export, parse_ints
@@ -493,8 +493,9 @@ def run_amorphous_bulk(
                 outdir / "md" / f"md_{sample:03d}.log",
                 outdir / "md" / f"md_{sample:03d}.extxyz" if settings.trajectory_interval else None,
             )
-            energy = relax(atoms, calculator, fmax=settings.fmax, steps=settings.max_steps, cell=settings.relax_cell)
-            max_force = _max_force(atoms)
+            relax_stats = relax_with_stats(atoms, calculator, fmax=settings.fmax, steps=settings.max_steps, cell=settings.relax_cell)
+            energy = relax_stats["energy_eV"]
+            max_force = relax_stats["max_force_eV_A"]
             frame = _clean_copy(atoms, {"task": "amorphous_bulk", "role": "amorphous_bulk", "sample": sample, "frame_id": sample})
             diagnostics, sample_curves = structure_diagnostics(frame)
             curves[f"sample_{sample:03d}"] = sample_curves
@@ -507,8 +508,12 @@ def run_amorphous_bulk(
                 "delta_e_vs_crystal_eV_per_atom": (
                     round(energy / len(frame) - reference["energy_per_atom_eV"], 6) if reference else None
                 ),
-                "relax": {"max_force_eV_A": round(max_force, 4), "converged": max_force <= settings.fmax * 1.0001,
-                          "cell_relaxed": settings.relax_cell},
+                "relax": {
+                    "max_force_eV_A": round(max_force, 4),
+                    "n_steps": int(relax_stats["n_steps"]),
+                    "converged": bool(relax_stats["converged"]),
+                    "cell_relaxed": settings.relax_cell,
+                },
                 "cell_lengths_A": [round(float(v), 4) for v in frame.cell.lengths()],
                 "cell_angles_deg": [round(float(v), 3) for v in frame.cell.angles()],
                 "wall_seconds": round(time.perf_counter() - clock, 1),

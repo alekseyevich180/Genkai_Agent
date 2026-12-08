@@ -44,6 +44,7 @@ from ..mlip.calculators import (
     is_mock,
     molecule_in_box,
     relax,
+    relax_with_stats,
     resolve_mace_model,
 )
 from ..builders.sam import (
@@ -58,7 +59,7 @@ from ..builders.sam import (
 )
 from ..mlip.search_sampler import DEFAULT_SAMPLER, add_sampler_argument, make_sampler
 from ..builders.sites import in_plane_mic, unwrap_group
-from ..structure_io import export_frames, read_molecule, sha256_of, write_frames, write_manifest
+from ..structure_io import ensure_vacuum_gap, export_frames, read_molecule, sha256_of, write_frames, write_manifest
 from ..builders.substrate import Substrate, add_substrate_arguments, parse_export, parse_ints, substrate_from_args, surface_area
 
 FAILED_PLACEMENT_ENERGY = 1.0e6
@@ -301,11 +302,14 @@ def run_sam_search(
     singles = []
     for rank_input in chosen:
         atoms = _from_json(rank_input.user_attrs["structure"])
-        total = relax(atoms, calc, fmax=search.fmax, steps=search.max_steps)
+        ensure_vacuum_gap(atoms, min_vacuum=10.0)
+        stats = relax_with_stats(atoms, calc, fmax=search.fmax, steps=search.max_steps)
+        total = stats["energy_eV"]
         designed = [tuple(pair) for pair in rank_input.user_attrs["designed"]]
         retained, worst = binding_check(atoms, designed, search.binding_tolerance)
         e_ads = _e_ads(total, 1, rank_input.user_attrs["removed_h"], refs)
         atoms.calc = None
+        ensure_vacuum_gap(atoms, min_vacuum=10.0)
         singles.append(
             {
                 "trial": rank_input.number,
@@ -313,6 +317,9 @@ def run_sam_search(
                 "tilt_deg": round(rank_input.params.get("tilt", 0.0), 3),
                 "azimuth_deg": round(rank_input.params["azimuth"], 3),
                 "E_ads_eV": e_ads,
+                "max_force_eV_A": stats["max_force_eV_A"],
+                "n_steps": int(stats["n_steps"]),
+                "converged": bool(stats["converged"]),
                 "binding_retained": retained,
                 "worst_bond_excess_A": round(worst, 4),
                 "removed_h": int(rank_input.user_attrs["removed_h"]),
@@ -350,16 +357,22 @@ def run_sam_search(
                 report["error"] = f"Copied molecules overlap (contact ratio {ratio:.3f} < {CLASH_FRACTION})."
                 coverage_reports.append(report)
                 continue
-            total = relax(layer, calc, fmax=search.fmax, steps=search.max_steps)
+            ensure_vacuum_gap(layer, min_vacuum=10.0)
+            cov_stats = relax_with_stats(layer, calc, fmax=search.fmax, steps=search.max_steps)
+            total = cov_stats["energy_eV"]
             retained, worst = binding_check(layer, designed, search.binding_tolerance)
             e_ads = _e_ads(total, count, count * best["removed_h"], refs)
             layer.calc = None
+            ensure_vacuum_gap(layer, min_vacuum=10.0)
             layer.info.update({"task": "sam_search", "role": "sam_coverage", "molecule_count": count})
             report.update(
                 {
                     "site_groups": [[int(i) for i in g] for g, _, _ in chosen_groups],
                     "E_ads_total_eV": e_ads,
                     "E_ads_per_molecule_eV": e_ads / count,
+                    "max_force_eV_A": cov_stats["max_force_eV_A"],
+                    "n_steps": int(cov_stats["n_steps"]),
+                    "converged": bool(cov_stats["converged"]),
                     "density_per_nm2": round(count / (surface_area(layer) / 100.0), 4),
                     "binding_retained": retained,
                     "worst_bond_excess_A": round(worst, 4),
@@ -384,6 +397,23 @@ def run_sam_search(
     structures_path = write_frames(outdir / "sam_search_structures.extxyz", frames)
     best_path = write_frames(outdir / "sam_search_best.extxyz", [frames[1]]) if len(frames) > 1 else None
     exported = export_frames(frames, outdir / "exports", "sam_search", export) if export else []
+    sam_warnings: list[str] = []
+    not_converged = [
+        f"single_rank_{idx}" for idx, row in enumerate(singles, start=1) if not row.get("converged", True)
+    ] + [
+        f"coverage_{row['requested_count']}"
+        for row in coverage_reports
+        if "converged" in row and not row["converged"]
+    ]
+    if not is_mock(search.calculator):
+        if singles and not singles[0].get("binding_retained", True):
+            sam_warnings.append(
+                f"Best SAM single-molecule candidate lost designed anchor bond "
+                f"(worst excess {singles[0].get('worst_bond_excess_A')} A)."
+            )
+        if not_converged:
+            sam_warnings.append(f"SAM relaxation did not reach fmax={search.fmax} eV/A for: {', '.join(not_converged)}.")
+
     manifest = {
         "schema_version": "1.0",
         "generator": "genkai.modeling.surface.screening.sam_search",
@@ -418,7 +448,7 @@ def run_sam_search(
             "best_structure": best_path.as_posix() if best_path is not None else None,
             "exports": [p.as_posix() for p in exported],
         },
-        "validation": {"notes": notes},
+        "validation": {"notes": notes, "warnings": sam_warnings, "not_converged": not_converged},
         "conventions": {"frames": "0 = relaxed clean slab, then ranked single-molecule structures, then coverage layers"},
     }
     manifest_path = write_manifest(outdir / "sam_search_manifest.json", manifest)

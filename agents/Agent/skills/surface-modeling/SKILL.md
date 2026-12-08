@@ -17,6 +17,7 @@ metadata:
   entrypoints:
     - scripts/surface/slab_generation.py
     - scripts/vacancy/vacancy_landscape.py
+    - scripts/doped/doped_builder.py
     - scripts/adsorbate/adsorbate_landscape.py
     - scripts/metal_cluster/surface_cluster_builder.py
     - scripts/sam/sam_builder.py
@@ -53,7 +54,8 @@ compatibility entrypoints for Skill callers.
 
 1. Build the surface slab from a bulk crystal with `scripts/surface/slab_generation.py` (pymatgen; see below), or supply an existing slab in CIF, VASP/POSCAR, XYZ, or another ASE-readable format.
 2. Generate realistic modified surfaces:
-   - oxygen vacancies with `scripts/vacancy/vacancy_landscape.py`
+   - oxygen/sulfur vacancies with `scripts/vacancy/vacancy_landscape.py`
+   - substitutional doping (bulk or slab) with `scripts/doped/doped_builder.py`
    - adsorbate coverage structures with `scripts/adsorbate/adsorbate_landscape.py`
    - SAM-functionalized surfaces with `scripts/sam/sam_builder.py`
    - ALD-modified surfaces (amorphous film or island) with `scripts/ald/ald_overlayer.py`
@@ -123,11 +125,11 @@ What the generator does:
 3. Enumerates all terminations with pymatgen `SlabGenerator` and prefers
    non-polar, stoichiometric, symmetric ones. Polarity is evaluated with guessed
    oxidation states.
-4. Makes `c` orthogonal to the surface, wraps atoms into the cell in-plane,
-   tiles laterally to `--min-lateral-size` (default 8 A perpendicular width),
-   fixes layers below `--fixed-fraction` (default 0.5) or the bottom
-   `--fixed-layers`, and tags atoms (0 = fixed subsurface, 1 = free surface
-   region).
+4. Makes `c` orthogonal to the surface, applies 2D Gauss in-plane lattice reduction by default
+   (`--no-reduce-in-plane` disables; `--orthogonalize-ab` searches a near-orthogonal 2D supercell),
+   wraps atoms into the cell in-plane, tiles laterally to `--min-lateral-size` (default 8 A perpendicular width;
+   `--max-atoms` guards against oversized supercells), fixes layers below `--fixed-fraction` (default 0.5)
+   or the bottom `--fixed-layers`, and tags atoms (0 = fixed subsurface, 1 = free surface region).
 5. Places the slab at the bottom of the cell, `--bottom-margin` (default 0.5 A)
    above it, with all vacuum above the top surface; `--slab-position center`
    splits the vacuum instead.
@@ -638,18 +640,20 @@ per-method CLIs above. The owner is `genkai.modeling.surface.app.jobs` (console 
 `docs/surface-modeling-user-guide.md` and runnable examples are in `examples/surface_jobs/`.
 
 ```bash
-genkai-surface methods                    # open methods; `methods sam` lists every key
-genkai-surface template sam -o job.yaml   # commented template
-genkai-surface check job.yaml             # validate only
-genkai-surface run job.yaml               # run, check structures, write manifest.json
+genkai-surface methods                              # open 14 methods; `methods sam` lists every key
+genkai-surface template sam -o job.yaml             # commented template
+genkai-surface check job.yaml                       # validate + MLIP routing & physical advisories
+genkai-surface run job.yaml                         # run, check structures, escalate physics warnings, write manifest.json
+genkai-surface run --resume job.yaml                # resume completed steps using job_fingerprint
+genkai-surface report runs/my_run --copy-structures # summarize best structures, metrics, warnings & top/side PNGs
 ```
 
-- Structure generation: `slab`, `vacancy`, `adsorbate`, `cluster`, `sam`, `ald`, `amorphous_slab`.
+- Structure generation: `slab`, `vacancy`, `doped`, `adsorbate`, `cluster`, `sam`, `ald`, `amorphous_slab`.
   Without `mlip` the runner appends `--calculator=none` (and `--max-steps=0` or
   `--relax-steps=0` where they exist). Methods that need an MLIP profile from `genkai.yaml`:
-  `sam_search`, `amorphous_surfaces`, `amorphous_interface`, `cluster_search` and
-  `amorphous_bulk` (melt-quench; chain it with `amorphous_slab` in one `jobs:` file, see
-  `examples/mlip_jobs/05_crystal_to_amorphous_slab.yaml`). Materials Project keys are rejected.
+  `sam_search`, `amorphous_surfaces`, `amorphous_interface`, `cluster_search`, `amorphous_bulk`
+  and `relax`. `mlip: auto` (together with optional `routes:` in `genkai.yaml`) routes each method to
+  its preferred profile/UMA task head. Materials Project keys are rejected.
 - Each job file key maps to one CLI flag through the option table in `jobs.py`; defaults
   and choices come from the method's own `_build_parser()`. When a method CLI changes,
   update the table; `tests/modeling/test_surface_jobs.py` fails on unknown flags.
@@ -663,8 +667,12 @@ step's structure into the next step's input (`surface`, `input` or `amorphous`);
 owner is `genkai.modeling.surface.app.pipeline`, started by the same
 `genkai-surface check/run` commands. Examples: `examples/surface_jobs/09_*.yaml`, `10_*.yaml`.
 
-- Order (checked; `allow_order: true` overrides): amorphous_bulk -> slab/amorphous_slab ->
-  vacancy -> ald -> cluster -> sam -> adsorbate. Only the first step names its input.
+- Order (checked; `allow_order: true` overrides): `[doped(bulk) ->]` `amorphous_bulk` ->
+  `slab`/`amorphous_slab`/`amorphous_surfaces` -> `vacancy`/`doped` -> `ald`/`amorphous_interface` ->
+  `cluster`/`cluster_search` -> `sam`/`sam_search` -> `adsorbate` (`relax` is allowed after any step).
+  All 14 methods are wired into `STEP_KINDS`; only the first step names its input.
+  Top-level `mlip: auto` or `mlip_routes:` assigns method-specific MLIP profiles per step.
+  `run --resume` skips completed unchanged steps and preserves intermediate candidate checksums.
 - `pick`: `first` (default), an index or index list, `all` (each candidate becomes a
   branch; `max_branches`, default 20), or `lowest_energy`: the candidates are relaxed with
   the top-level `mlip` profile (method `relax`, `genkai.modeling.surface.screening.relax`),
@@ -695,8 +703,11 @@ owner is `genkai.modeling.surface.app.pipeline`, started by the same
   `builders/molecules.py`: NO2, NO, CO, CO2, H2, O2, O3, H2O, NH3, H2S, SO2, CH4, CH3OH,
   C2H5OH, HCHO, CH3CHO, CH3COCH3, C6H6; aliases such as ethanol, acetone) or a file. In a
   pipeline, adsorbate steps default to `coverage_counts: [1]`, `patterns: [uniform]`.
-- Energy-screening methods (`sam_search`, `cluster_search`, `amorphous_*`) are not pipeline
-  steps yet; run them on pipeline results. Server example: `examples/mlip_jobs/06_pipeline_energy_pick.yaml`.
+- All 14 methods (including `sam_search`, `cluster_search`, `amorphous_surfaces`, `amorphous_interface`
+  and `doped`) can run directly as pipeline steps as well as standalone jobs. Screening methods also write
+  uniform `*_best.extxyz` files (`sam_search_best.extxyz`, `surface_best.extxyz`, `interface_best.extxyz`,
+  `mlip_output/mlip_best_structure.extxyz`) and `cluster_search_manifest.json`. Server examples:
+  `examples/mlip_jobs/06_pipeline_energy_pick.yaml`, `examples/mlip_jobs/07_doped_al2o3_zn_amorphous.yaml`.
 
 ## Practical Guidance
 

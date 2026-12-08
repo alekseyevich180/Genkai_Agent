@@ -65,6 +65,7 @@ from ase import Atoms
 
 from ..structure_io import (
     components,
+    ensure_vacuum_gap,
     has_components,
     label_components,
     read_frames,
@@ -76,7 +77,10 @@ from . import jobs
 GENERATOR = "genkai.modeling.surface.app.pipeline"
 DEFAULT_MIN_VACUUM_A = 10.0
 DEFAULT_MAX_BRANCHES = 20
-TOP_KEYS = {"pipeline", "output", "description", "allow_order", "min_vacuum", "max_branches", "config", "mlip"}
+TOP_KEYS = {
+    "pipeline", "output", "description", "allow_order", "min_vacuum", "max_branches",
+    "config", "mlip", "mlip_routes", "system_type",
+}
 STEP_ONLY_KEYS = {"pick", "pick_count"}
 STEP_FORBIDDEN_KEYS = {"output": "步骤的输出目录由流水线自动安排", "config": "MLIP 配置文件写在流水线顶层 config"}
 
@@ -215,6 +219,8 @@ class Pipeline:
     description: str | None
     config_path: Path | None
     mlip: str | None = None
+    mlip_routes: dict[str, str] = field(default_factory=dict)
+    system_type: str = "auto"
 
 
 @dataclass
@@ -289,8 +295,16 @@ def _placeholder(output: Path, step_index: int, method: str) -> Path:
     return output / f"{step_index:02d}_{method}" / "<由上一步生成>" / "candidate.extxyz"
 
 
-def _energy_job_mapping(structures: Path, output: Path, mlip: str | None) -> dict[str, Any]:
-    return {"method": "relax", "mlip": mlip or "default", "structures": str(structures), "output": str(output)}
+def _energy_job_mapping(structures: Path, output: Path, mlip: str | None, system_type: str = "auto") -> dict[str, Any]:
+    mapping: dict[str, Any] = {
+        "method": "relax",
+        "mlip": mlip or "default",
+        "structures": str(structures),
+        "output": str(output),
+    }
+    if system_type and system_type != "auto":
+        mapping["system_type"] = system_type
+    return mapping
 
 
 def load_pipeline(path: str | Path, *, config_path: Path | None = None) -> Pipeline:
@@ -323,8 +337,30 @@ def load_pipeline(path: str | Path, *, config_path: Path | None = None) -> Pipel
         config_path = (source.parent / Path(os.path.expanduser(str(data["config"]).strip()))).absolute()
     mlip = None if jobs._unset(data.get("mlip")) else str(data["mlip"]).strip()
     if mlip is not None and mlip.lower() == "none":
-        problems.append("顶层 mlip 是能量模型的配置名（如 uma、mace、default）；不需要能量时不写这一项")
+        problems.append("顶层 mlip 是能量模型的配置名（如 uma、mace、default、auto）；不需要能量时不写这一项")
         mlip = None
+    system_type = "auto"
+    raw_system_type = data.get("system_type")
+    if not jobs._unset(raw_system_type):
+        try:
+            system_type = jobs.normalize_system_type(raw_system_type)
+        except ValueError as exc:
+            problems.append(str(exc))
+    mlip_routes: dict[str, str] = {}
+    raw_routes = data.get("mlip_routes")
+    if raw_routes is not None and not jobs._unset(raw_routes):
+        if not isinstance(raw_routes, dict):
+            problems.append("顶层 mlip_routes 必须是“方法名: MLIP 配置名”的映射表")
+        else:
+            for r_key, r_val in raw_routes.items():
+                if not isinstance(r_key, str) or not isinstance(r_val, str) or not r_key.strip() or not r_val.strip():
+                    problems.append("mlip_routes 的键和值都必须为非空字符串")
+                    continue
+                norm_key = r_key.strip().lower().replace("-", "_")
+                if norm_key not in STEP_KINDS:
+                    problems.append(f"mlip_routes 中未知的方法名 {r_key!r}（可用：{', '.join(STEP_KINDS)}）")
+                    continue
+                mlip_routes[norm_key] = r_val.strip()
 
     steps: list[Step] = []
     previous: Step | None = None  # last valid step
@@ -335,8 +371,7 @@ def load_pipeline(path: str | Path, *, config_path: Path | None = None) -> Pipel
         method = str(mapping.get("method", "")).strip().lower().replace("-", "_")
         kind = STEP_KINDS.get(method)
         if kind is None:
-            hint = "（能量筛选方法以后接入；可在流水线结果上单独运行）" if method in jobs.METHODS else ""
-            problems.append(f"{prefix}method {mapping.get('method')!r} 不能用于流水线；可用：{', '.join(STEP_KINDS)}{hint}")
+            problems.append(f"{prefix}method {mapping.get('method')!r} 不能用于流水线；可用：{', '.join(STEP_KINDS)}")
             previous = previous_stage = None
             continue
         for key, reason in STEP_FORBIDDEN_KEYS.items():
@@ -385,8 +420,13 @@ def load_pipeline(path: str | Path, *, config_path: Path | None = None) -> Pipel
                 )
             if makes == "same":
                 makes = previous.makes if previous is not None else "surface"
-        if jobs.METHODS[method].requires_mlip and "mlip" not in mapping and mlip:
-            mapping["mlip"] = mlip
+        if "system_type" not in mapping and system_type != "auto":
+            mapping["system_type"] = system_type
+        if "mlip" not in mapping:
+            if method in mlip_routes and jobs.METHODS[method].calculator_flag is not None:
+                mapping["mlip"] = mlip_routes[method]
+            elif mlip and jobs.METHODS[method].requires_mlip:
+                mapping["mlip"] = mlip
         defaults_applied: dict[str, str] = {}
         if method == "amorphous_bulk" and index > 0 and not ({"supercell", "min_atoms"} & set(mapping)):
             mapping["supercell"] = [1, 1, 1]
@@ -401,14 +441,21 @@ def load_pipeline(path: str | Path, *, config_path: Path | None = None) -> Pipel
         probe["output"] = str(_placeholder(output, index + 1, method).parent)
         if index > 0 and kind.input_key:
             probe[kind.input_key] = str(_placeholder(output, index + 1, method))
-        job, issues = jobs._parse_job(source, index, probe, config_path)
+        job, issues = jobs._parse_job(source, index, probe, config_path, route_overrides=mlip_routes)
         problems.extend(prefix + issue for issue in issues)
         energy_job = None
         if pick.by_energy and method != "relax":
             # Energies come from relaxing the candidates with the pipeline's MLIP profile.
             placeholder = _placeholder(output, index + 1, method)
+            energy_mlip = mlip_routes.get("relax") or mlip
+            step_stype = str(mapping.get("system_type") or system_type)
             energy_job, energy_issues = jobs._parse_job(
-                source, index, _energy_job_mapping(placeholder, placeholder.parent / "energy", mlip), config_path
+                source,
+                index,
+                _energy_job_mapping(placeholder, placeholder.parent / "energy", energy_mlip, step_stype),
+                config_path,
+                route_overrides=mlip_routes,
+                context_method=method,
             )
             problems.extend(f"{prefix}pick: lowest_energy 需要能量模型：{issue}" for issue in energy_issues)
         if job is None:
@@ -422,8 +469,10 @@ def load_pipeline(path: str | Path, *, config_path: Path | None = None) -> Pipel
     if problems:
         raise PipelineError(source, problems)
     description = None if jobs._unset(data.get("description")) else str(data["description"]).strip()
-    return Pipeline(source, output, steps, float(min_vacuum), int(max_branches), allow == "true", description,
-                    config_path, mlip)
+    return Pipeline(
+        source, output, steps, float(min_vacuum), int(max_branches), allow == "true", description,
+        config_path, mlip, mlip_routes, system_type,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -433,16 +482,7 @@ def load_pipeline(path: str | Path, *, config_path: Path | None = None) -> Pipel
 
 def ensure_vacuum(atoms: Atoms, min_vacuum: float) -> float:
     """Raise the cell top so ``min_vacuum`` A of vacuum lie above the top atom; return the added height."""
-    cell = atoms.cell.array.copy()
-    if np.abs(cell[2, :2]).max() > 1e-4 or np.abs(cell[:2, 2]).max() > 1e-4:
-        return 0.0  # c is not the surface normal; leave the cell alone
-    needed = float(atoms.positions[:, 2].max()) + min_vacuum
-    if needed <= cell[2, 2] + 1e-9:
-        return 0.0
-    added = needed - float(cell[2, 2])
-    cell[2, 2] = needed
-    atoms.set_cell(cell, scale_atoms=False)
-    return added
+    return ensure_vacuum_gap(atoms, min_vacuum=min_vacuum)
 
 
 def finalize_candidate(frame: Atoms, step: Step, *, first: bool, min_vacuum: float) -> tuple[Atoms, dict[str, Any]]:
@@ -496,6 +536,11 @@ def check_pipeline(pipeline: Pipeline, stream: TextIO) -> int:
           + ("（allow_order: true）" if pipeline.allow_order else ""), file=stream)
     if pipeline.mlip:
         print(f"    能量模型（MLIP 步骤与 lowest_energy）：{pipeline.mlip}", file=stream)
+    if pipeline.system_type != "auto":
+        print(f"    体系类型：{pipeline.system_type}", file=stream)
+    if pipeline.mlip_routes:
+        routes_text = ", ".join(f"{k}={v}" for k, v in pipeline.mlip_routes.items())
+        print(f"    分步 MLIP 路由：{routes_text}", file=stream)
     missing = 0
     probed: dict[tuple[Path, str], str | None] = {}
     for step in pipeline.steps:
@@ -523,11 +568,23 @@ def check_pipeline(pipeline: Pipeline, stream: TextIO) -> int:
                 missing += 1
         if step.defaults_applied:
             print(f"    流水线默认：{', '.join(f'{k}={v}' for k, v in step.defaults_applied.items())}", file=stream)
+        if job.mlip_route_note:
+            print(f"    MLIP 路由：{job.mlip_route_note}", file=stream)
+        advisory = jobs.job_physical_advisory(job)
+        if advisory:
+            print(f"    {advisory}", file=stream)
         if step.pick.by_energy and step.method != "relax":
-            print(f"    按能量挑选：先用 {pipeline.mlip or 'default'} 弛豫全部候选，再按组成取最低", file=stream)
+            energy_name = step.energy_template.profile.name if (step.energy_template and step.energy_template.profile) else (pipeline.mlip or "default")
+            print(f"    按能量挑选：先用 {energy_name} 弛豫全部候选，再按组成取最低", file=stream)
+            if step.energy_template is not None:
+                if step.energy_template.mlip_route_note:
+                    print(f"    选优路由：{step.energy_template.mlip_route_note}", file=stream)
+                e_advisory = jobs.job_physical_advisory(step.energy_template)
+                if e_advisory:
+                    print(f"    {e_advisory}", file=stream)
         print(f"    将运行：{job.method.module} {jobs.display_command(jobs.build_argv(job))}", file=stream)
     if jobs._directory_has_content(pipeline.output):
-        print("    注意：输出目录已有内容，运行时需要加 --overwrite 或换一个 output", file=stream)
+        print("    注意：输出目录已有内容，运行时需要加 --overwrite、--resume 或换一个 output", file=stream)
     if missing:
         print(f"流水线共 {len(pipeline.steps)} 步，{missing} 个输入文件或 MLIP 环境有问题。", file=stream)
         return 2
@@ -535,45 +592,85 @@ def check_pipeline(pipeline: Pipeline, stream: TextIO) -> int:
     return 0
 
 
+def _reuse_or_write_frames(path: Path, frames: list[Atoms], *, reuse: bool) -> Path:
+    """Keep an existing intermediate extxyz untouched on resume when its structure signature matches.
+
+    Preserves file SHA-256 and mtime so downstream steps (and ``energy`` relax jobs) are not
+    spuriously invalidated by minor float/metadata formatting differences across versions.
+    """
+    if reuse and path.is_file():
+        try:
+            existing = read_frames(path)
+            if len(existing) == len(frames) and all(
+                len(a) == len(b)
+                and a.get_chemical_formula(mode="hill") == b.get_chemical_formula(mode="hill")
+                for a, b in zip(existing, frames)
+            ):
+                return path
+        except Exception:
+            pass
+    return write_frames(path, frames)
+
+
 def _pick_by_energy(
     pipeline: Pipeline, step: Step, job: jobs.Job, run_dir: Path, finalized: list[Atoms],
-    *, overwrite: bool, quiet: bool, stream: TextIO,
-) -> tuple[list[int], list[Atoms], list[dict[str, Any]], str | None, str]:
+    *, overwrite: bool, resume: bool = False, reuse_candidates: bool = False, quiet: bool, stream: TextIO,
+) -> tuple[list[int], list[Atoms], list[dict[str, Any]], str | None, str, bool]:
     """Relax every candidate (unless the step is a relax step), then keep the lowest per composition."""
+    energy_resumed = False
     if step.method == "relax":
         relaxed, records = _energies_from_relax(job.output)
         energy_manifest = (job.output / "relax_manifest.json").as_posix()
         model = _model_text(job)
+        energy_resumed = reuse_candidates
     else:
-        structures = write_frames(run_dir / "pipeline" / "all_candidates.extxyz", finalized)
+        structures = _reuse_or_write_frames(
+            run_dir / "pipeline" / "all_candidates.extxyz", finalized, reuse=reuse_candidates
+        )
         energy_dir = run_dir / "energy"
+        energy_mlip = pipeline.mlip_routes.get("relax") or pipeline.mlip
+        step_stype = str(step.mapping.get("system_type") or pipeline.system_type)
         energy_job, issues = jobs._parse_job(
-            pipeline.source, step.index, _energy_job_mapping(structures, energy_dir, pipeline.mlip), pipeline.config_path
+            pipeline.source,
+            step.index,
+            _energy_job_mapping(structures, energy_dir, energy_mlip, step_stype),
+            pipeline.config_path,
+            route_overrides=pipeline.mlip_routes,
+            context_method=step.method,
         )
         if energy_job is None:
             raise RuntimeError("无法准备能量计算：" + "；".join(issues))
         print(f"    流水线：用 {energy_job.profile.name if energy_job.profile else '?'} 弛豫 {len(finalized)} 个候选以比较能量",
               file=stream)
-        result = jobs.run_job(energy_job, overwrite=overwrite, quiet=quiet, stream=stream)
+        result = jobs.run_job(energy_job, overwrite=overwrite, resume=resume, quiet=quiet, stream=stream)
         jobs._print_result(result, stream)
         if result.status == "FAIL":
             raise RuntimeError(f"候选的能量计算失败，见 {energy_dir / 'run.log'}")
+        energy_resumed = result.resumed
         relaxed, records = _energies_from_relax(energy_dir)
         energy_manifest = (energy_dir / "relax_manifest.json").as_posix()
         model = _model_text(energy_job)
     chosen = select_lowest(records, step.pick.count)
-    return chosen, relaxed, records, energy_manifest, model
+    return chosen, relaxed, records, energy_manifest, model, energy_resumed
 
 
 def _model_text(job: jobs.Job) -> str:
     return f"{job.profile.name} ({job.calculator})" if job.profile else "none"
 
 
-def run_pipeline(pipeline: Pipeline, *, overwrite: bool = False, quiet: bool = False, stream: TextIO = sys.stdout) -> int:
-    if jobs._directory_has_content(pipeline.output) and not overwrite:
-        print(f"输出目录 {pipeline.output} 已有内容；请换一个 output、删除该目录，或加 --overwrite。", file=stream)
+def run_pipeline(
+    pipeline: Pipeline,
+    *,
+    overwrite: bool = False,
+    resume: bool = False,
+    quiet: bool = False,
+    stream: TextIO = sys.stdout,
+) -> int:
+    if jobs._directory_has_content(pipeline.output) and not (overwrite or resume):
+        print(f"输出目录 {pipeline.output} 已有内容；请换一个 output、删除该目录，或加 --overwrite / --resume。", file=stream)
         return 1
-    print(f"\n== 流水线 {pipeline.source.name}：{' → '.join(s.method for s in pipeline.steps)}", file=stream)
+    mode_tag = "（断点续跑）" if resume else ""
+    print(f"\n== 流水线 {pipeline.source.name}{mode_tag}：{' → '.join(s.method for s in pipeline.steps)}", file=stream)
     print(f"    输出目录：{pipeline.output}", file=stream)
     branches = [Branch((), None)]
     step_records: list[dict[str, Any]] = []
@@ -589,7 +686,9 @@ def run_pipeline(pipeline: Pipeline, *, overwrite: bool = False, quiet: bool = F
             mapping["output"] = str(run_dir)
             if step.index > 0 and step.kind.input_key:
                 mapping[step.kind.input_key] = str(branch.structure)
-            job, issues = jobs._parse_job(pipeline.source, step.index, mapping, pipeline.config_path)
+            job, issues = jobs._parse_job(
+                pipeline.source, step.index, mapping, pipeline.config_path, route_overrides=pipeline.mlip_routes
+            )
             print(f"\n== [{step.title}] {branch.name}  →  {run_dir}", file=stream)
             run: dict[str, Any] = {"branch": branch.name, "run_dir": run_dir.as_posix(), "input": (
                 branch.structure.as_posix() if branch.structure else None)}
@@ -598,11 +697,17 @@ def run_pipeline(pipeline: Pipeline, *, overwrite: bool = False, quiet: bool = F
                 failures.append(f"{step.title} {branch.name}：" + "；".join(issues))
                 runs.append(run)
                 continue
-            result = jobs.run_job(job, overwrite=overwrite, quiet=quiet, stream=stream)
+            result = jobs.run_job(job, overwrite=overwrite, resume=resume, quiet=quiet, stream=stream)
             jobs._print_result(result, stream)
             statuses.append(result.status)
-            run.update(status=result.status, manifest=result.manifest.as_posix() if result.manifest else None,
-                       calculator=job.calculator)
+            run.update(
+                status=result.status,
+                manifest=result.manifest.as_posix() if result.manifest else None,
+                calculator=job.calculator,
+                resumed=result.resumed,
+            )
+            if result.method_warnings:
+                run["method_warnings"] = list(result.method_warnings)
             if job.profile:
                 evidence.add(_model_text(job))
             if result.status == "FAIL":
@@ -616,13 +721,16 @@ def run_pipeline(pipeline: Pipeline, *, overwrite: bool = False, quiet: bool = F
                 finalized = [finalize_candidate(frame, step, first=step.index == 0, min_vacuum=pipeline.min_vacuum)
                              for frame in frames]
                 energies: list[dict[str, Any]] | None = None
+                energy_resumed = False
                 if step.pick.by_energy:
-                    chosen, relaxed, energies, energy_manifest, model = _pick_by_energy(
+                    chosen, relaxed, energies, energy_manifest, model, energy_resumed = _pick_by_energy(
                         pipeline, step, job, run_dir, [atoms for atoms, _ in finalized],
-                        overwrite=overwrite, quiet=quiet, stream=stream,
+                        overwrite=overwrite, resume=resume, reuse_candidates=(resume and result.resumed),
+                        quiet=quiet, stream=stream,
                     )
                     run["energy_manifest"] = energy_manifest
                     run["energy_model"] = model
+                    run["energy_resumed"] = energy_resumed
                     evidence.add(model)
                     finalized = [finalize_candidate(atoms, step, first=step.index == 0, min_vacuum=pipeline.min_vacuum)
                                  for atoms in relaxed]
@@ -636,11 +744,14 @@ def run_pipeline(pipeline: Pipeline, *, overwrite: bool = False, quiet: bool = F
                 runs.append(run)
                 continue
             picked = []
+            can_reuse_picked = resume and result.resumed and (energy_resumed if step.pick.by_energy else True)
             for candidate in chosen:
                 atoms, record = finalized[candidate]
                 label = " > ".join([*(f"{c['method']}#{c['candidate']}" for c in branch.chain), f"{step.method}#{candidate}"])
                 atoms.info = {"pipeline_label": label, "pipeline_step": step.index + 1}
-                path = write_frames(run_dir / "pipeline" / f"candidate_{candidate:03d}.extxyz", [atoms])
+                path = _reuse_or_write_frames(
+                    run_dir / "pipeline" / f"candidate_{candidate:03d}.extxyz", [atoms], reuse=can_reuse_picked
+                )
                 link = {"step": step.index + 1, "method": step.method, "candidate": candidate,
                         "run_dir": run_dir.as_posix(), "file": path.as_posix(), **record}
                 if energies is not None:
@@ -690,8 +801,14 @@ def run_pipeline(pipeline: Pipeline, *, overwrite: bool = False, quiet: bool = F
         "description": pipeline.description,
         "status": status,
         "order": [step.method for step in pipeline.steps],
-        "settings": {"min_vacuum_A": pipeline.min_vacuum, "max_branches": pipeline.max_branches,
-                     "allow_order": pipeline.allow_order, "mlip": pipeline.mlip},
+        "settings": {
+            "min_vacuum_A": pipeline.min_vacuum,
+            "max_branches": pipeline.max_branches,
+            "allow_order": pipeline.allow_order,
+            "mlip": pipeline.mlip,
+            "mlip_routes": pipeline.mlip_routes,
+            "system_type": pipeline.system_type,
+        },
         "energy_models_used": sorted(evidence),
         "steps": step_records,
         "structures": leaves,

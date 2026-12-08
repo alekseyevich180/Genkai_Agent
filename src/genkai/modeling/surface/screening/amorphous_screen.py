@@ -60,10 +60,11 @@ from ..mlip.calculators import (
     evidence_for,
     is_mock,
     relax,
+    relax_with_stats,
     resolve_mace_model,
 )
 from ..mlip.search_sampler import DEFAULT_SAMPLER, add_sampler_argument, make_sampler
-from ..structure_io import export_frames, read_structure, sha256_of, write_frames, write_manifest
+from ..structure_io import ensure_vacuum_gap, export_frames, read_structure, sha256_of, write_frames, write_manifest
 from ..builders.substrate import (
     Substrate,
     add_substrate_arguments,
@@ -109,12 +110,12 @@ class ModelSettings:
         )
 
 
-def _anneal_then_relax(atoms: Atoms, calc, model: ModelSettings, seed: int) -> tuple[float, bool]:
+def _anneal_then_relax(atoms: Atoms, calc, model: ModelSettings, seed: int) -> tuple[dict[str, Any], bool]:
     annealed = False
     if model.anneal_steps > 0 and not is_mock(model.calculator):
         anneal(atoms, calc, temperature=model.anneal_temperature, steps=model.anneal_steps, seed=seed)
         annealed = True
-    return relax(atoms, calc, fmax=model.fmax, steps=model.max_steps), annealed
+    return relax_with_stats(atoms, calc, fmax=model.fmax, steps=model.max_steps), annealed
 
 
 def _header(model: ModelSettings) -> dict[str, Any]:
@@ -242,8 +243,10 @@ def screen_surfaces(
         stoich = composition_report(slab, relaxed_bulk)["stoichiometric"]
         slab.calc = calc
         e_unrelaxed = float(slab.get_potential_energy())
-        e_relaxed, annealed = _anneal_then_relax(slab, calc, model, model.seed + sample)
+        stats, annealed = _anneal_then_relax(slab, calc, model, model.seed + sample)
+        e_relaxed = stats["energy_eV"]
         slab.calc = None
+        ensure_vacuum_gap(slab, min_vacuum=max(10.0, float(settings.vacuum)))
         gamma = None
         reason = None
         if stoich:
@@ -266,6 +269,9 @@ def screen_surfaces(
                 "annealed": annealed,
                 "E_unrelaxed_eV": e_unrelaxed,
                 "E_relaxed_eV": e_relaxed,
+                "max_force_eV_A": stats["max_force_eV_A"],
+                "n_steps": int(stats["n_steps"]),
+                "converged": bool(stats["converged"]),
                 "surface_energy_eV_A2": gamma,
                 "surface_energy_J_m2": gamma * EV_PER_A2_TO_J_PER_M2 if gamma is not None else None,
                 "gamma_reason": reason,
@@ -279,8 +285,16 @@ def screen_surfaces(
         frames[k].info["rank"] = rank
         ranked_frames.append(frames[k])
     structures_path = write_frames(outdir / "amorphous_surfaces_ranked.extxyz", ranked_frames)
+    best_path = write_frames(outdir / "surface_best.extxyz", [ranked_frames[0]]) if ranked_frames else None
     sample_paths = [write_frames(outdir / f"surface_rank_{r:02d}.extxyz", [f]).as_posix() for r, f in enumerate(ranked_frames, start=1)]
     exported = export_frames(ranked_frames, outdir / "exports", "surface_rank", export) if export else []
+    ordered_rows = [rows[k] for k in order]
+    not_converged = [r["rank"] for r in ordered_rows if not r.get("converged", True)]
+    surf_warnings = (
+        [f"Amorphous surface relaxation not converged for rank(s): {not_converged} (fmax={model.fmax} eV/A)."]
+        if (not_converged and not is_mock(model.calculator))
+        else []
+    )
     manifest = {
         "schema_version": "1.0",
         "generator": "genkai.modeling.surface.screening.amorphous_screen surfaces",
@@ -292,8 +306,14 @@ def screen_surfaces(
         "surface_energy_definition": (
             "both faces free: (E - N eps_bulk) / 2A; bottom fixed: (E_relaxed - N eps_bulk)/A - (E_unrelaxed - N eps_bulk)/2A"
         ),
-        "samples": [rows[k] for k in order],
-        "files": {"structures": structures_path.as_posix(), "ranked": sample_paths, "exports": [p.as_posix() for p in exported]},
+        "samples": ordered_rows,
+        "files": {
+            "structures": structures_path.as_posix(),
+            "best_structure": best_path.as_posix() if best_path is not None else None,
+            "ranked": sample_paths,
+            "exports": [p.as_posix() for p in exported],
+        },
+        "validation": {"not_converged": not_converged, "warnings": surf_warnings},
     }
     write_manifest(outdir / "amorphous_surfaces_manifest.json", manifest)
     return manifest
@@ -408,8 +428,11 @@ def search_interface(
             study.optimize(objective, n_trials=settings.n_trials)
             best = study.best_params
             atoms = _shifted(frame, film_mask, best["dx"], best["dy"], best["gap"])
-            e_interface, annealed = _anneal_then_relax(atoms, calc, model, model.seed + index)
+            ensure_vacuum_gap(atoms, min_vacuum=12.0)
+            stats, annealed = _anneal_then_relax(atoms, calc, model, model.seed + index)
+            e_interface = stats["energy_eV"]
             atoms.calc = None
+            ensure_vacuum_gap(atoms, min_vacuum=12.0)
             w_adh = (substrate_cache[key] + e_film - e_interface) / area
             atoms.info.update({"task": "amorphous_interface_search", "candidate": label})
             frames.append(atoms)
@@ -424,6 +447,9 @@ def search_interface(
                     "screen_trials": len(study.trials),
                     "annealed": annealed,
                     "E_interface_eV": e_interface,
+                    "max_force_eV_A": stats["max_force_eV_A"],
+                    "n_steps": int(stats["n_steps"]),
+                    "converged": bool(stats["converged"]),
                     "E_substrate_eV": substrate_cache[key],
                     "E_film_eV": e_film,
                     "W_adh_eV_A2": w_adh,
@@ -441,7 +467,15 @@ def search_interface(
         frames[k].info["rank"] = rank
         ranked.append(frames[k])
     structures_path = write_frames(outdir / "amorphous_interfaces_ranked.extxyz", ranked)
+    best_path = write_frames(outdir / "interface_best.extxyz", [ranked[0]]) if ranked else None
     exported = export_frames(ranked, outdir / "exports", "interface_rank", export) if export else []
+    ordered_rows = [rows[k] for k in order]
+    not_converged = [r["candidate"] for r in ordered_rows if not r.get("converged", True)]
+    iface_warnings = (
+        [f"Amorphous interface relaxation not converged for candidate(s): {', '.join(not_converged)} (fmax={model.fmax} eV/A)."]
+        if (not_converged and not is_mock(model.calculator))
+        else []
+    )
     manifest = {
         "schema_version": "1.0",
         "generator": "genkai.modeling.surface.screening.amorphous_screen interface",
@@ -450,8 +484,13 @@ def search_interface(
         "amorphous_bulk": bulk_record,
         "settings": asdict(settings),
         "adhesion_definition": "W_adh = (E_substrate + E_film - E_interface) / A; larger = more stable interface",
-        "candidates": [rows[k] for k in order],
-        "files": {"structures": structures_path.as_posix(), "exports": [p.as_posix() for p in exported]},
+        "candidates": ordered_rows,
+        "files": {
+            "structures": structures_path.as_posix(),
+            "best_structure": best_path.as_posix() if best_path is not None else None,
+            "exports": [p.as_posix() for p in exported],
+        },
+        "validation": {"not_converged": not_converged, "warnings": iface_warnings},
     }
     write_manifest(outdir / "amorphous_interfaces_manifest.json", manifest)
     return manifest

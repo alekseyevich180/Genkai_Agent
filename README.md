@@ -3,11 +3,10 @@
 SAGE（An AI agent for automated atomistic surface modeling in gas sensor research）分支只保留了
 Genkai 中的表面建模部分：
 
-- 切面、阴离子空位（O/S）、分子吸附、金属团簇、SAM、ALD 非晶覆盖层、纯非晶表面，以及从晶体熔融-淬火得到非晶块体，
-  共 8 种结构生成方法；
-- 流水线：把这些方法按“体相 → 表面 → 空位 → ALD → 团簇 → SAM → 吸附”自动串起来，后面的步骤自动避开前面加上的东西；
+- 切面（默认自动二维 Gauss 面内晶胞约化，支持正交超胞与原子数保护）、阴离子空位（O/S）、元素替换掺杂（`doped`）、分子吸附、金属团簇、SAM、ALD 非晶覆盖层、纯非晶表面，以及从晶体熔融-淬火得到非晶块体，共 9 种结构生成方法；
+- 流水线：把全部 14 种方法按“[体相掺杂 →] 非晶块体 → 表面 → 空位/掺杂 → ALD/界面 → 团簇/搜索 → SAM/搜索 → 吸附（任意位置可插 relax）”自动串起来，后面的步骤自动避开前面加上的东西；支持原生断点续跑（`--resume`）与一键生成汇总报告（`./genkai report`）；
 - 结构库与随机生成：`sample/` 里有 30 个 MP 稳定晶体和 30 个 VOC 分子，`genkai-surface random` 按现实规则随机组合出复杂表面；
-- MLIP 筛选层：弛豫、按能量挑选候选，以及切面、空位、吸附、SAM、非晶表面与界面、团簇或岛的筛选，支持 MACE 和 UMA。
+- MLIP 筛选层：弛豫、按能量挑选候选，以及切面、空位、掺杂、吸附、SAM、非晶表面与界面、团簇或岛的筛选，支持 MACE 和 UMA（支持 `routes` / `mlip: auto` / `mlip_routes` 按方法自动切换任务头与物理提示）。
 
 工作原理（数据怎么流动、每个文件管什么、怎么加新方法）见 [AGENTS.md](AGENTS.md) 的“项目工作原理”一节。
 
@@ -77,17 +76,19 @@ output: ../runs/my_surface     # 项目根目录的 runs/my_surface
 用 `./genkai methods` 看方法，`./genkai methods slab` 看某个方法的全部参数，
 `./genkai template slab -o tasks/another_surface.yaml` 生成新的中文注释模板。
 
-MLIP 计算只需在任务里选择已配置的 `mlip: uma`、`mace` 或 `default`；
+MLIP 计算只需在任务里选择已配置的 `mlip: uma`、`mace`、`default` 或 `auto`（按方法自动路由任务头）；
 GPU 服务器上须把运行命令放入所在集群的 Slurm 脚本，由 `sbatch`/`srun` 启动。
 安装脚本生成配置和任务，不会自动提交真实计算或生成特定集群的 Slurm 资源设置。
 
-其他检查与能量筛选示例：
+其他检查、能量筛选、断点续跑与报告示例：
 
 ```bash
-./genkai doctor                             # 检查 MLIP 配置，不加载模型
-./genkai methods                            # 可用的方法
-./genkai check tasks/sam_search.yaml         # 修改参数文件后先检查
-./genkai run tasks/sam_search.yaml           # 运行
+./genkai doctor                                    # 检查 MLIP 配置，不加载模型
+./genkai methods                                   # 可用的 14 种方法
+./genkai check tasks/sam_search.yaml               # 修改参数文件后先检查（含物理任务头提示）
+./genkai run tasks/sam_search.yaml                 # 运行
+./genkai run --resume tasks/my_pipeline.yaml       # 断点续跑：自动跳过已完成且输入未变的步骤
+./genkai report runs/my_pipeline --copy-structures # 一键汇总最优结构、物理指标、告警并出顶/侧视图
 ```
 
 任务文件写法、输出说明和常见问题见 [表面建模使用手册](docs/surface-modeling-user-guide.md)。
@@ -109,8 +110,8 @@ coverage_counts: [1, 2]
 output: runs/my_sam
 ```
 
-`sam_search`、`amorphous_surfaces`、`amorphous_interface`、`cluster_search`、`amorphous_bulk` 自动使用所选配置；
-`slab`、`vacancy`、`adsorbate` 可加 `mlip: <名称>` 启用能量计算。不启用 MLIP 的旧任务仍只生成结构。
+`sam_search`、`amorphous_surfaces`、`amorphous_interface`、`cluster_search`、`amorphous_bulk`、`relax` 自动使用所选配置；
+`slab`、`vacancy`、`doped`、`adsorbate` 可加 `mlip: <名称>` 启用能量计算。不启用 MLIP 的旧任务仍只生成结构。
 **最快的上手方式**：复制 [examples/recipes](examples/recipes) 里最接近的例子（12 个常见气敏体系），
 改晶体文件、气体名（直接写 `NO2`、`CO`、`C2H5OH` 等）和吸附位点元素后 `./genkai run`。
 
@@ -221,10 +222,10 @@ bash scripts/mlip-python.sh uma scripts/run_modeling_smoke.py --profile server -
 
 | 路径 | 内容 |
 | --- | --- |
-| `src/genkai/modeling/surface/builders/` | 结构生成：切面、空位、吸附、团簇、SAM、ALD、纯非晶表面 |
-| `src/genkai/modeling/surface/screening/` | 能量筛选：SAM 锚定搜索、非晶表面/界面筛选、团簇与岛放置搜索 |
-| `src/genkai/modeling/surface/mlip/` | 计算器（none/emt/MACE/UMA）、搜索采样器（TPE/周期 GP）、`genkai.yaml` 配置 |
-| `src/genkai/modeling/surface/app/` | `genkai-surface`（`jobs.py`）和安装向导（`setup.py`） |
+| `src/genkai/modeling/surface/builders/` | 结构生成：切面、空位、掺杂（`doped`）、吸附、团簇、SAM、ALD、非晶块体、纯非晶表面 |
+| `src/genkai/modeling/surface/screening/` | 能量筛选与弛豫：多帧弛豫（`relax`）、SAM 锚定搜索、非晶表面/界面筛选、团簇与岛放置搜索 |
+| `src/genkai/modeling/surface/mlip/` | 计算器（none/emt/MACE/UMA）、搜索采样器（TPE/周期 GP）、`genkai.yaml` 配置与方法路由 |
+| `src/genkai/modeling/surface/app/` | `genkai-surface`（`jobs.py`）、流水线（`pipeline.py`）、随机生成（`random_jobs.py`）、汇总报告（`report.py`）和安装向导（`setup.py`） |
 | `src/genkai/modeling/surface/` 顶层 | `structure_io.py`（文件约定与结构检查）、论文计划执行器；旧路径的 `slab.py` 等是转发模块 |
 | `src/genkai/modeling/` | PToModel 建模计划（mapping、ptomodel、checklist、schema） |
 | `src/genkai/contracts/`、`src/genkai/workflow/` | artifact 与运行清单（`manifest.json`）契约 |

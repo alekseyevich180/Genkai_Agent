@@ -16,7 +16,7 @@ from ase.optimize import LBFGS
 
 from ..mlip.calculators import molecule_in_box
 from ..mlip.search_sampler import add_sampler_argument, make_sampler
-from ..structure_io import label_components, sanitize_atoms_info, write_frames
+from ..structure_io import ensure_vacuum_gap, label_components, sanitize_atoms_info, write_frames, write_manifest
 
 
 CALCULATOR = None
@@ -1186,9 +1186,10 @@ def main(argv: list[str] | None = None):
             )
 
         best_structure = best_item["atoms"]
-        write(structure_output_dir / "mlip_best_structure.cif", best_structure)
         best_frame = best_structure.copy()
         best_frame.calc = None
+        ensure_vacuum_gap(best_frame, min_vacuum=float(args.min_vacuum))
+        write(structure_output_dir / "mlip_best_structure.cif", best_frame)
         best_frame.info = {
             "task": "cluster_search",
             "role": "best_cluster_on_slab",
@@ -1201,12 +1202,13 @@ def main(argv: list[str] | None = None):
             "n_anchor_atoms": int(best_item["n_anchor_atoms"]),
             "n_components": int(best_item["n_components"]),
         }
-        write_frames(structure_output_dir / "mlip_best_structure.extxyz", [best_frame])
+        best_extxyz_path = write_frames(structure_output_dir / "mlip_best_structure.extxyz", [best_frame])
 
         ranked_frames: list[Atoms] = []
         for rank, item in enumerate(export_pool[: args.candidate_pool_size], start=1):
             frame = item["atoms"].copy()
             frame.calc = None
+            ensure_vacuum_gap(frame, min_vacuum=float(args.min_vacuum))
             frame.info = {
                 "task": "cluster_search",
                 "role": "cluster_on_slab_ranked",
@@ -1218,14 +1220,51 @@ def main(argv: list[str] | None = None):
                 "morphology_ok": bool(item["morphology_ok"]),
             }
             ranked_frames.append(frame)
-        if ranked_frames:
+        structures_extxyz_path = (
             write_frames(structure_output_dir / "cluster_search_structures.extxyz", ranked_frames)
+            if ranked_frames
+            else None
+        )
 
         for index, item in enumerate(export_pool[: args.selection_count], start=1):
             struct = item["atoms"]
             cif_path = structure_output_dir / f"{index:02d}_trial_{item['source_trial']:03d}.cif"
             write(cif_path, struct)
             write(vasp_dir / f"{index}.vasp", struct, format="vasp", direct=True, sort=True, vasp5=True)
+
+        cs_warnings: list[str] = []
+        if all_detached:
+            cs_warnings.append("Every refined cluster_search candidate detached beyond detach_cutoff.")
+        elif not bool(best_item.get("morphology_ok", True)):
+            cs_warnings.append(
+                f"Best cluster_search candidate did not pass morphology filters "
+                f"(n_anchor_atoms={best_item.get('n_anchor_atoms')}, n_components={best_item.get('n_components')})."
+            )
+        write_manifest(
+            args.output_dir / "cluster_search_manifest.json",
+            {
+                "schema_version": "1.0",
+                "generator": "genkai.modeling.surface.screening.cluster_search",
+                "calculator": args.calculator,
+                "best": {
+                    "trial": int(best_item["source_trial"]),
+                    "stage": str(best_item["stage"]),
+                    "seed_name": str(best_item["seed_name"]),
+                    "energy_eV": round(float(best_item["energy"]), 6),
+                    "detached": bool(best_item["detached"]),
+                    "morphology_ok": bool(best_item["morphology_ok"]),
+                    "n_anchor_atoms": int(best_item["n_anchor_atoms"]),
+                    "n_components": int(best_item["n_components"]),
+                },
+                "all_detached": bool(all_detached),
+                "files": {
+                    "best_structure": best_extxyz_path.as_posix(),
+                    "best_cif": (structure_output_dir / "mlip_best_structure.cif").as_posix(),
+                    "structures": structures_extxyz_path.as_posix() if structures_extxyz_path else None,
+                },
+                "validation": {"warnings": cs_warnings},
+            },
+        )
     else:
         best_trial, all_detached = select_best_trial(study)
         if all_detached:
@@ -1234,9 +1273,10 @@ def main(argv: list[str] | None = None):
                 "falling back to the global best trial for mlip_best_structure."
             )
         best_structure = json_to_atoms(best_trial.user_attrs["structure"])
-        write(structure_output_dir / "mlip_best_structure.cif", best_structure)
         best_frame = best_structure.copy()
         best_frame.calc = None
+        ensure_vacuum_gap(best_frame, min_vacuum=float(args.min_vacuum))
+        write(structure_output_dir / "mlip_best_structure.cif", best_frame)
         best_frame.info = {
             "task": "cluster_search",
             "role": "best_cluster_on_slab",
@@ -1244,12 +1284,13 @@ def main(argv: list[str] | None = None):
             "energy_eV": float(best_trial.value),
             "detached": bool(best_trial.user_attrs.get("detached", False)),
         }
-        write_frames(structure_output_dir / "mlip_best_structure.extxyz", [best_frame])
+        best_extxyz_path = write_frames(structure_output_dir / "mlip_best_structure.extxyz", [best_frame])
 
         ranked_frames = []
         for rank, trial in enumerate(ranked_trials, start=1):
             frame = json_to_atoms(trial.user_attrs["structure"])
             frame.calc = None
+            ensure_vacuum_gap(frame, min_vacuum=float(args.min_vacuum))
             frame.info = {
                 "task": "cluster_search",
                 "role": "cluster_on_slab_ranked",
@@ -1258,8 +1299,11 @@ def main(argv: list[str] | None = None):
                 "energy_eV": float(trial.value),
             }
             ranked_frames.append(frame)
-        if ranked_frames:
+        structures_extxyz_path = (
             write_frames(structure_output_dir / "cluster_search_structures.extxyz", ranked_frames)
+            if ranked_frames
+            else None
+        )
 
         selected_trials = select_trials_for_dft(
             ranked_trials=ranked_trials,
@@ -1271,6 +1315,33 @@ def main(argv: list[str] | None = None):
             seed=args.selection_random_seed,
         )
         export_selected_candidates(selected_trials, structure_output_dir, vasp_dir)
+
+        cs_warnings = (
+            ["Every cluster_search trial detached beyond detach_cutoff."]
+            if all_detached
+            else []
+        )
+        write_manifest(
+            args.output_dir / "cluster_search_manifest.json",
+            {
+                "schema_version": "1.0",
+                "generator": "genkai.modeling.surface.screening.cluster_search",
+                "calculator": args.calculator,
+                "best": {
+                    "trial": int(best_trial.number),
+                    "energy_eV": round(float(best_trial.value), 6),
+                    "detached": bool(best_trial.user_attrs.get("detached", False)),
+                    "morphology_ok": bool(best_trial.user_attrs.get("morphology_ok", True)),
+                },
+                "all_detached": bool(all_detached),
+                "files": {
+                    "best_structure": best_extxyz_path.as_posix(),
+                    "best_cif": (structure_output_dir / "mlip_best_structure.cif").as_posix(),
+                    "structures": structures_extxyz_path.as_posix() if structures_extxyz_path else None,
+                },
+                "validation": {"warnings": cs_warnings},
+            },
+        )
 
     print(f"Selected MLIP structures written to {structure_output_dir}")
     print(f"VASP inputs written to {vasp_dir}")

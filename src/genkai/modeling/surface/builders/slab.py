@@ -196,6 +196,10 @@ class SlabSettings:
     # above the slab; "center": vacuum split above and below.
     slab_position: str = "bottom"
     bottom_margin: float = 0.5
+    reduce_in_plane: bool = True
+    orthogonalize_ab: bool = False
+    max_atoms: int | None = None
+    large_slab_warning_atoms: int = 500
 
     def __post_init__(self) -> None:
         if self.min_slab_size <= 0 or self.min_vacuum_size <= 0 or self.min_lateral_size <= 0:
@@ -210,6 +214,8 @@ class SlabSettings:
             raise ValueError("fixed_layers must be >= 0.")
         if self.repeat_xy is not None and (len(self.repeat_xy) != 2 or min(self.repeat_xy) < 1):
             raise ValueError("repeat_xy requires two positive integers.")
+        if self.max_atoms is not None and self.max_atoms < 1:
+            raise ValueError("max_atoms must be a positive integer.")
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -224,6 +230,9 @@ class SlabSettings:
             "symprec": self.symprec,
             "slab_position": self.slab_position,
             "bottom_margin_A": self.bottom_margin,
+            "reduce_in_plane": self.reduce_in_plane,
+            "orthogonalize_ab": self.orthogonalize_ab,
+            "max_atoms": self.max_atoms,
         }
 
 
@@ -635,14 +644,135 @@ def atomic_layers(z_values: np.ndarray, tolerance: float) -> list[np.ndarray]:
     return [np.array(layer, dtype=int) for layer in layers]
 
 
-def lateral_repeats(slab: Structure, settings: SlabSettings) -> tuple[int, int]:
+def _in_plane_gamma_deg(a2: np.ndarray, b2: np.ndarray) -> float:
+    denom = float(np.linalg.norm(a2) * np.linalg.norm(b2))
+    if denom <= 1e-12:
+        return 90.0
+    cos_val = float(np.clip(np.dot(a2, b2) / denom, -1.0, 1.0))
+    return math.degrees(math.acos(cos_val))
+
+
+def gauss_reduce_2d(a2: np.ndarray, b2: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Lagrange/Gauss 2D lattice reduction: returns unimodular 2x2 matrix M (det=+1) and reduced (a, b)."""
+    matrix = np.eye(2, dtype=int)
+    a = np.asarray(a2, dtype=float).copy()
+    b = np.asarray(b2, dtype=float).copy()
+    for _ in range(64):
+        if float(np.dot(a, a)) > float(np.dot(b, b)) + 1e-12:
+            a, b = b, a
+            matrix = matrix[[1, 0], :]
+        aa = float(np.dot(a, a))
+        if aa <= 1e-12:
+            break
+        mu = int(round(float(np.dot(a, b) / aa)))
+        if mu == 0:
+            break
+        b = b - mu * a
+        matrix[1] = matrix[1] - mu * matrix[0]
+    # Keep right-handed orientation in xy so det(M) == +1 and c remains along +z.
+    cross_old = float(a2[0] * b2[1] - a2[1] * b2[0])
+    cross_new = float(a[0] * b[1] - a[1] * b[0])
+    if (cross_old >= 0.0 and cross_new < 0.0) or (cross_old < 0.0 and cross_new > 0.0):
+        b = -b
+        matrix[1] = -matrix[1]
+    return matrix, a, b
+
+
+def _apply_in_plane_matrix(atoms: Atoms, m2: np.ndarray) -> Atoms:
+    """Apply a 2x2 integer transformation in the ab plane while leaving c untouched."""
+    from ase.build import make_supercell
+
+    p3 = np.eye(3, dtype=int)
+    p3[:2, :2] = m2
+    transformed = make_supercell(atoms, p3)
+    transformed.wrap(pbc=[True, True, False])
+    return transformed
+
+
+def reduce_in_plane_2d(atoms: Atoms, *, preserve_axis_order: bool = False) -> tuple[Atoms, np.ndarray, bool]:
+    """Apply unimodular 2D Gauss reduction when it strictly makes the ab cell less skewed."""
+    cell = atoms.cell.array
+    a2, b2 = cell[0, :2], cell[1, :2]
+    old_gamma = _in_plane_gamma_deg(a2, b2)
+    m2, a_red, b_red = gauss_reduce_2d(a2, b2)
+    new_gamma = _in_plane_gamma_deg(a_red, b_red)
+    if abs(new_gamma - 90.0) >= abs(old_gamma - 90.0) - 0.5:
+        return atoms, np.eye(2, dtype=int), False
+    if preserve_axis_order and np.array_equal(m2, np.array([[0, 1], [-1, 0]])):
+        return atoms, np.eye(2, dtype=int), False
+    return _apply_in_plane_matrix(atoms, m2), m2, True
+
+
+def _lateral_widths_from_cell(cell: np.ndarray) -> tuple[float, float]:
+    area = float(np.linalg.norm(np.cross(cell[0], cell[1])))
+    return area / float(np.linalg.norm(cell[1])), area / float(np.linalg.norm(cell[0]))
+
+
+def _find_near_orthogonal_supercell_2d(
+    a2: np.ndarray,
+    b2: np.ndarray,
+    min_lateral_size: float,
+    *,
+    max_det: int = 24,
+) -> tuple[np.ndarray, tuple[int, int]] | None:
+    """Find a small-area 2D supercell matrix M (det > 0) with near-90 deg angle and widths >= min_lateral_size."""
+    base_area = abs(float(a2[0] * b2[1] - a2[1] * b2[0]))
+    if base_area <= 1e-12:
+        return None
+    # Baseline tiling area on the already-reduced cell to bound the search.
+    wa0 = base_area / float(np.linalg.norm(b2))
+    wb0 = base_area / float(np.linalg.norm(a2))
+    base_rep = (
+        max(1, math.ceil(min_lateral_size / wa0 - 1e-6)),
+        max(1, math.ceil(min_lateral_size / wb0 - 1e-6)),
+    )
+    base_det = base_rep[0] * base_rep[1]
+    limit_det = min(max_det, max(base_det + 2, int(math.ceil(base_det * 1.5))))
+    # Build short integer candidate vectors in 2D.
+    max_n = min(6, max(2, int(math.ceil(min_lateral_size / min(np.linalg.norm(a2), np.linalg.norm(b2)))) + 1))
+    vecs: list[tuple[tuple[int, int], np.ndarray, float]] = []
+    for i in range(-max_n, max_n + 1):
+        for j in range(-max_n, max_n + 1):
+            if i == 0 and j == 0:
+                continue
+            v = i * a2 + j * b2
+            length = float(np.linalg.norm(v))
+            if length >= min_lateral_size - 1e-6 and length <= min_lateral_size * 2.6:
+                vecs.append(((i, j), v, length))
+    best_key: tuple[float, int, float] | None = None
+    best_mat: np.ndarray | None = None
+    for (i1, j1), v1, l1 in vecs:
+        if i1 < 0 or (i1 == 0 and j1 < 0):
+            continue
+        for (i2, j2), v2, l2 in vecs:
+            det = i1 * j2 - j1 * i2
+            if det <= 0 or det > limit_det:
+                continue
+            area = det * base_area
+            w1 = area / l2
+            w2 = area / l1
+            if w1 < min_lateral_size - 1e-6 or w2 < min_lateral_size - 1e-6:
+                continue
+            gamma = _in_plane_gamma_deg(v1, v2)
+            skew = abs(gamma - 90.0)
+            if skew > 15.0:
+                continue
+            aspect = max(l1, l2) / max(min(l1, l2), 1e-9)
+            key = (round(skew, 2), det, round(aspect, 3))
+            if best_key is None or key < best_key:
+                best_key = key
+                best_mat = np.array([[i1, j1], [i2, j2]], dtype=int)
+    if best_mat is None:
+        return None
+    return best_mat, (1, 1)
+
+
+def lateral_repeats(slab: Structure | Atoms, settings: SlabSettings) -> tuple[int, int]:
     """Repeats so both perpendicular in-plane widths reach ``min_lateral_size``."""
     if settings.repeat_xy is not None:
         return settings.repeat_xy
-    a_vec, b_vec = slab.lattice.matrix[0], slab.lattice.matrix[1]
-    area = float(np.linalg.norm(np.cross(a_vec, b_vec)))
-    width_a = area / float(np.linalg.norm(b_vec))
-    width_b = area / float(np.linalg.norm(a_vec))
+    cell = slab.cell.array if isinstance(slab, Atoms) else slab.lattice.matrix
+    width_a, width_b = _lateral_widths_from_cell(cell)
     return (
         max(1, math.ceil(settings.min_lateral_size / width_a - 1e-6)),
         max(1, math.ceil(settings.min_lateral_size / width_b - 1e-6)),
@@ -662,17 +792,50 @@ def _fixed_indices(atoms: Atoms, layers: list[np.ndarray], settings: SlabSetting
 
 
 def finalize_slab(candidate: SlabCandidate, settings: SlabSettings) -> tuple[Atoms, dict[str, Any]]:
-    """Orthogonalize c, tile laterally, then tag and fix the bottom of the slab."""
+    """Orthogonalize c, optionally reduce/orthogonalize ab, tile laterally, then tag and fix the bottom."""
     slab = candidate.slab.copy()
     slab.remove_oxidation_states()
     slab = slab.get_orthogonal_c_slab()
-    repeats = lateral_repeats(slab, settings)
     atoms = _plain_atoms(slab)
     # Orthogonalizing c keeps Cartesian positions, which leaves tilted facets as a
     # "staircase" outside the cell. Wrapping in-plane only is physically identical
     # under periodic boundaries and keeps z (and thus layers and vacuum) unchanged.
     atoms.wrap(pbc=[True, True, False])
-    atoms = atoms.repeat((repeats[0], repeats[1], 1))
+
+    in_plane_matrix = np.eye(2, dtype=int)
+    in_plane_reduced = False
+    if settings.reduce_in_plane:
+        atoms, red_mat, in_plane_reduced = reduce_in_plane_2d(
+            atoms, preserve_axis_order=settings.repeat_xy is not None
+        )
+        in_plane_matrix = red_mat
+
+    orthogonalized_ab = False
+    if settings.orthogonalize_ab and settings.repeat_xy is None:
+        cell_now = atoms.cell.array
+        gamma_now = _in_plane_gamma_deg(cell_now[0, :2], cell_now[1, :2])
+        if abs(gamma_now - 90.0) > 1.0:
+            found = _find_near_orthogonal_supercell_2d(cell_now[0, :2], cell_now[1, :2], settings.min_lateral_size)
+            if found is not None:
+                ortho_mat, repeats = found
+                atoms = _apply_in_plane_matrix(atoms, ortho_mat)
+                in_plane_matrix = ortho_mat @ in_plane_matrix
+                orthogonalized_ab = True
+            else:
+                repeats = lateral_repeats(atoms, settings)
+                atoms = atoms.repeat((repeats[0], repeats[1], 1))
+        else:
+            repeats = lateral_repeats(atoms, settings)
+            atoms = atoms.repeat((repeats[0], repeats[1], 1))
+    else:
+        repeats = lateral_repeats(atoms, settings)
+        atoms = atoms.repeat((repeats[0], repeats[1], 1))
+
+    if settings.max_atoms is not None and len(atoms) > settings.max_atoms:
+        raise ValueError(
+            f"Finalized slab has {len(atoms)} atoms, exceeding --max-atoms={settings.max_atoms}. "
+            "Reduce --min-lateral-size / --min-slab-size, enable --orthogonalize-ab, or pass --repeat-xy."
+        )
 
     # c is the surface normal here, so z positions map directly onto the cell height.
     cell_height = float(np.linalg.norm(atoms.cell.array[2]))
@@ -695,10 +858,15 @@ def finalize_slab(candidate: SlabCandidate, settings: SlabSettings) -> tuple[Ato
 
     cell = atoms.cell.array
     area = float(np.linalg.norm(np.cross(cell[0], cell[1])))
+    gamma_deg = _in_plane_gamma_deg(cell[0, :2], cell[1, :2])
     geometry = {
         "n_atoms": len(atoms),
         "formula": atoms.get_chemical_formula(mode="hill"),
         "repeat_xy": list(repeats),
+        "in_plane_reduced": in_plane_reduced,
+        "orthogonalized_ab": orthogonalized_ab,
+        "in_plane_matrix": in_plane_matrix.tolist(),
+        "gamma_deg": round(gamma_deg, 2),
         "lateral_widths_A": [
             round(area / float(np.linalg.norm(cell[1])), 4),
             round(area / float(np.linalg.norm(cell[0])), 4),
@@ -783,6 +951,15 @@ def validate_slab(
                 code="small_lateral_cell",
                 message=f"In-plane widths {widths[0]:.2f} / {widths[1]:.2f} A are below "
                 f"{settings.min_lateral_size} A; adsorbates or clusters may interact with images.",
+            )
+        )
+    if settings.large_slab_warning_atoms > 0 and len(atoms) > settings.large_slab_warning_atoms:
+        warnings.append(
+            ValidationIssue(
+                code="large_slab",
+                message=f"Slab has {len(atoms)} atoms (> {settings.large_slab_warning_atoms}); "
+                "MLIP searches may be slow. Consider smaller --min-lateral-size or --orthogonalize-ab.",
+                context={"n_atoms": len(atoms)},
             )
         )
 
@@ -1090,6 +1267,22 @@ def _build_parser() -> argparse.ArgumentParser:
             "lattices, which use the conventional standard cell; conventional; input."
         ),
     )
+    parser.add_argument(
+        "--no-reduce-in-plane",
+        action="store_true",
+        help="Disable unimodular 2D Gauss reduction of skewed in-plane (a, b) vectors before lateral tiling.",
+    )
+    parser.add_argument(
+        "--orthogonalize-ab",
+        action="store_true",
+        help="Search a small near-orthogonal 2D supercell (gamma ~ 90 deg) when tiling laterally.",
+    )
+    parser.add_argument(
+        "--max-atoms",
+        type=int,
+        default=None,
+        help="Fail with an error if the finalized slab exceeds this atom count.",
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--prefix", default="slab")
     return parser
@@ -1106,6 +1299,9 @@ def main(argv: list[str] | None = None) -> int:
         fixed_layers=args.fixed_layers,
         slab_position=args.slab_position,
         bottom_margin=args.bottom_margin,
+        reduce_in_plane=not args.no_reduce_in_plane,
+        orthogonalize_ab=args.orthogonalize_ab,
+        max_atoms=args.max_atoms,
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     run_config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}

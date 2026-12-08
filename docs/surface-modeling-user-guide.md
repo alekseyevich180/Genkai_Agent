@@ -16,14 +16,16 @@ ZnO 检测乙醇、SAM 修饰 SnO2 检测 NO2 等 12 个常见体系），复制
 
 | 方法 | 用途 | 必须提供 |
 | --- | --- | --- |
-| `slab` | 从块体晶体切出表面 slab | 块体结构 |
-| `vacancy` | 在含氧 slab 表面去掉 O 原子（氧空位） | slab |
+| `slab` | 从块体晶体切出表面 slab（默认二维 Gauss 晶胞约化） | 块体结构 |
+| `vacancy` | 在 slab 表面去掉 O 或 S 原子（表面阴离子空位） | slab |
+| `doped` | 在块体晶体或 slab 中进行元素替换掺杂（支持超胞与分散/近邻排布） | 块体或 slab、基体与掺杂元素 |
 | `adsorbate` | 把气体或有机分子放到表面位点上，生成不同覆盖度 | slab、分子（常见气体直接写名字，如 NO2、CO、乙醇 C2H5OH）、位点元素 |
 | `cluster` | 构建 fcc/hcp/bcc 金属团簇并放到表面 | slab、金属元素、团簇大小 |
 | `sam` | SAM 自组装单分子层：膦酸、羧酸、硫醇按选定结合方式锚定 | 块体或 slab、分子、结合方式、分子数 |
 | `ald` | ALD 非晶覆盖层：全覆盖成膜，或部分覆盖成岛 | 块体或 slab、非晶块体、覆盖方式 |
-| `amorphous_slab` | 从非晶块体切出纯非晶表面 | 非晶块体、厚度 |
+| `amorphous_slab` | 从非晶块体切出纯非晶表面 | 非晶块体、厚度或周期数 |
 | `amorphous_bulk` | 从晶体用 MLIP 熔融-淬火得到非晶块体（需要 MLIP 配置） | 晶体块体 |
+| `relax` | 用 MLIP 弛豫或单点计算多帧结构（也可作流水线中间弛豫步） | 结构文件 |
 
 用户输入的结构默认是 CIF，也可以用 POSCAR、XYZ、extxyz 等 ASE 能读取的格式。
 
@@ -203,10 +205,7 @@ pipeline:
 
 规则：
 
-- **顺序**：体相（`amorphous_bulk`）→ 表面（`slab`/`amorphous_slab`）→ 晶格缺陷（`vacancy`）→ 覆盖层（`ald`）→
-  负载团簇（`cluster`）→ 有机修饰（`sam`）→ 气体吸附（`adsorbate`）。同一层可以重复；倒序会报错。
-  确实需要倒序时（例如在 ALD 膜里做 O 空位：`ald` 之后接 `vacancy` 并写 `components: [overlayer]`），
-  在顶层写 `allow_order: true`。
+- **顺序**：`[doped(体相) →]` 体相（`amorphous_bulk`）→ 表面（`slab`/`amorphous_slab`/`amorphous_surfaces`）→ 晶格缺陷（`vacancy`/`doped`）→ 覆盖层（`ald`/`amorphous_interface`）→ 负载团簇（`cluster`/`cluster_search`）→ 有机修饰（`sam`/`sam_search`）→ 气体吸附（`adsorbate`）；`relax` 可插在任意一步之后。全部 14 种方法均已支持在 `pipeline:` 中串联；同一层可以重复，倒序需在顶层写 `allow_order: true`。
 - **接线**：第一步自己写输入（`bulk`、`crystal`、`amorphous` 或 `surface`）；后面的步骤不要写
   `surface`、`input`、`amorphous`，流水线会接上一步的结构。步骤里不能写 `output`。
 - **`pick`**：`first`（默认）、一个序号或序号列表（从 0 开始，如 `[0, 2]`）、`all`，或 `lowest_energy`。
@@ -224,11 +223,12 @@ pipeline:
 - **ALD 的限制**：已有团簇、SAM 或分子时，全覆盖膜（overcoat）不能做，会报错；岛状覆盖会避开它们。
   ALD 岛为了留出间距可能扩大面内超胞，前面加上的团簇等会随超胞一起重复（覆盖度不变）。
 - **真空**：每一步后自动把顶部真空补到 `min_vacuum`（默认 10 Å）；固定原子保持不变。
+- **分步路由与自动选型**：顶层可写 `mlip: auto`（按 `genkai.yaml` 的 `routes:` 或 UMA 任务头亲和自动匹配，如体相用 `omat`、吸附/团簇/SAM 用 `oc25`），或写 `mlip_routes: {amorphous_bulk: uma, adsorbate: uma_oc25}` 为特定步骤指定不同配置。
+- **断点续跑**：长流水线中途因超时/参数微调中断后，执行 `./genkai run --resume <文件>.yaml`，已完成且参数与输入未变的步骤会自动跳过并保留已有输出，仅从中断或改动处继续。
 - **结果**：`<output>/pipeline_structures.extxyz` 是全部最终结构，每个结构的 `pipeline_label` 记录来源，
   如 `slab#0 > vacancy#1 > cluster#0 > adsorbate#0`；`pipeline_manifest.json` 记录每一步的运行、候选、
   选择和补真空情况。每一步的输出在 `<output>/<序号_方法>/<分支>/`，各自有 `manifest.json` 和 `run.log`。
-- 能量筛选方法（`sam_search`、`cluster_search`、`amorphous_surfaces`、`amorphous_interface`）暂不能放进流水线，
-  可以对流水线的结果单独运行；流水线里的能量比较用 `relax` + `pick: lowest_energy`。
+  完成后可用 `./genkai report <output> --copy-structures` 一键汇总每步最优结构、物理指标与预览图。
 
 示例：`examples/surface_jobs/09_pipeline_vacancy_cluster_water.yaml`、`10_pipeline_vacancy_sam_water.yaml`
 （只生成结构）；`examples/mlip_jobs/06_pipeline_energy_pick.yaml`（按能量挑选，需要 MLIP）。
@@ -237,9 +237,13 @@ pipeline:
 
 - **slab**：不写 `facet` 时，按内置稳定晶面表选择。表里有 CeO2、TiO2、SnO2、RuO2、IrO2，
   以及 fcc、bcc、hcp 金属，岩盐、萤石、金红石结构。表里没有的材料会停下并提示，请写 `facet`。
-  晶面指数默认相对常规晶胞。
-- **vacancy**：只处理 O 空位。`z_frac_min`/`z_frac_max` 按整个晶胞高度的分数坐标计算；
-  slab 放在晶胞底部时，表层原子的 z 通常远小于 1。
+  晶面指数默认相对常规晶胞。默认开启二维面内 Gauss 晶胞约化（避免斜六方/刚玉等切面扩出过大超胞；
+  `no_reduce_in_plane: true` 可关闭）；需要近似正交面内超胞时可设 `orthogonalize_ab: true`，
+  担心超胞过大可设 `max_atoms` 上限（通过 `bulk` 自动切面的 `sam`/`ald`/`sam_search`/`amorphous_interface` 同样支持 `no_reduce_in_plane`、`orthogonalize_ab`、`slab_max_atoms`）。
+- **vacancy**：默认处理 O 空位，硫化物可写 `element: S`。`z_frac_min`/`z_frac_max` 按整个晶胞高度的分数坐标计算；
+  slab 放在晶胞底部时，表层原子的 z 通常远小于 1；推荐优先使用 `surface_depth`（按表面深度 Å 筛选）。
+- **doped**：支持块体或 slab 的元素替换掺杂（`host_element`、`dopant_element`、`dopant_counts`、`placement: spread|random|nearest`）；
+  体相掺杂后串接 `amorphous_bulk` 时，流水线默认给 `amorphous_bulk` 设 `supercell: [1, 1, 1]` 避免掺杂数倍增。
 - **adsorbate**：`site_symbols` 是吸附位点的表面元素，如 `Ce`。放置多个分子时，程序不检查分子之间的重叠，
   大分子在小晶胞上可能出现原子过近，检查结果会标为 WARN，请换大晶胞或减少分子数。
 - **cluster**：`cluster_element` 和 `cluster_bulk_file` 至少写一个；大小用 `cluster_atoms`、`cluster_layers`、
@@ -298,12 +302,21 @@ jobs:
 
 | 方法 | 主结构文件 |
 | --- | --- |
-| slab | `slab.extxyz`（另有 POSCAR 格式的 `slab.vasp`） |
-| vacancy、adsorbate | `structures/*.cif` |
-| cluster | `*_on_surface.cif` |
-| sam | `sam_structures.extxyz` |
+| slab | `slab.extxyz`（另有 POSCAR 格式的 `slab.vasp`；`export_relaxed: true` 时另有 `slab_relaxed.extxyz`） |
+| vacancy、adsorbate | `structures/*.cif`、`vacancy_structures.extxyz` / `adsorbate_structures.extxyz`（MLIP 最优：`stable_vacancy_structure.extxyz` / `single_adsorbate_best.extxyz`） |
+| doped | `doped_structures.extxyz`（及单帧 `doped_NNN.extxyz`） |
+| cluster | `*_on_surface.cif`、`cluster_structures.extxyz` |
+| sam / sam_search | `sam_structures.extxyz` / `sam_search_structures.extxyz` + `sam_search_best.extxyz` |
 | ald | `ald_structures.extxyz` |
-| amorphous_slab | `amorphous_slab_structures.extxyz` |
+| amorphous_slab / amorphous_surfaces / amorphous_interface | `amorphous_slab_structures.extxyz` / `amorphous_surfaces_ranked.extxyz` + `surface_best.extxyz` / `amorphous_interfaces_ranked.extxyz` + `interface_best.extxyz` |
+| cluster_search | `mlip_output/mlip_best_structure.extxyz`、`mlip_output/cluster_search_structures.extxyz`、`cluster_search_manifest.json` |
+| amorphous_bulk / relax | `amorphous_bulk_structures.extxyz` / `relaxed_structures.extxyz` |
+
+运行完成后可执行一键汇总命令，自动生成 `REPORT.md`、`report_summary.json`、各阶段顶视/侧视 PNG 预览图，并可选统一归档最优结构：
+
+```bash
+./genkai report runs/my_pipeline --copy-structures
+```
 
 extxyz 文件可以包含多个结构（多帧），并保留固定原子的信息，可以用 OVITO 或 `ase gui 文件名` 打开。
 CIF 不保存固定原子信息。
@@ -321,6 +334,7 @@ CIF 不保存固定原子信息。
   - 原子过近：最小接触比小于 0.6，即原子间距小于两原子共价半径之和的 0.6 倍。
   - 真空层小于 5 Å。
   - extxyz 里没有固定原子。
+  - 真实 MLIP 物理告警（也会将步骤状态升级为 WARN）：弛豫步数耗尽仍未收敛至 `fmax`、`amorphous_bulk` 熔融位移不足（< 1.5 Å）、`cluster_search` 最优构型脱附或形貌筛选失败、`sam_search` 锚定键断裂。
 - **FAIL**：方法运行出错或没有生成结构。屏幕上会显示最后几行输出，完整内容见 `run.log`。
 - **SKIP**：同一任务文件里前面的任务失败，这个任务没有运行。
 
@@ -362,7 +376,7 @@ genkai-surface run --quiet my_job.yaml
 | `YAML 格式错误` | 检查缩进和冒号后的空格；Windows 路径用 `/` 或单引号 |
 | `xxx 没有参数 yyy，是不是 zzz？` | 参数名拼错了；用 `genkai-surface methods <方法名>` 查看全部参数 |
 | `calculator 不能设置` | 目前只开放结构生成，删掉这一行 |
-| `输出目录已有内容` | 换一个 `output`，或删除旧目录，或加 `--overwrite`（旧文件不会被删除；本次没有更新的旧结构文件不计入检查和 `manifest.json`，但仍留在目录里） |
+| `输出目录已有内容` | 换一个 `output`，或删除旧目录，或加 `--resume`（断点续跑跳过已完成步骤），或加 `--overwrite`（旧文件不会被删除） |
 | slab 不写 facet 时报错要求审核 | 材料不在内置稳定晶面表里，请写 `facet` |
 | 吸附结构标为 WARN（原子过近） | 多个大分子挤在小晶胞里；换大晶胞（slab 的 `min_lateral_size` 或 `repeat_xy`）或减少分子数 |
 | 中文注释显示乱码或读取失败 | 把任务文件另存为 UTF-8 编码 |

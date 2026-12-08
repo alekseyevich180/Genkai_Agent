@@ -4,6 +4,7 @@
 
 ## 当前恢复入口（SAGE 分支）
 
+- 2026-12-07：核查 Job 269 / 270 / 275（续跑 Job 279）及最新两项 MLIP 串行测试 Job 289（`11_ZnO_dms`）与 Job 290（`14_MgAl2O4_Au13_pxylene`）全部 PASS；完成实用性改进 1–5 项落地并完成全板块连通性核查与整理（修复流水线 `--resume` 上游校验和稳定性与 `mlip: auto` 激活语义、对齐 `substrate` 与 `slab` 2D 约化选项、增强 `genkai report` 对体相 `doped`/历史 `cluster_search`/多体系与 OOM 归档的兼容性、同步全部文档/Skill/示例并新增 6 项跨板块集成测试）；全量 pytest（289 passed, 1 skipped, 2 deselected）、冒烟（PASS 32 / WARN 0 / FAIL 0 / SKIP 2）、30/30 示例 `check` 与 `git diff --check` 全部通过。详见 [2026-12-07](work_logs/2026-12-07.md)。
 - 2026-12-01：修复 `builders/adsorbate.py` 中 `--site-components` 误用 `parse_symbols()` 导致小写组件标签（`overlayer`/`cluster` 等）被首字母大写化而匹配失败的 Bug，并补齐回归测试；全量 pytest（271 passed, 1 skipped, 2 deselected）、冒烟（PASS 32 / WARN 0 / FAIL 0 / SKIP 2）与 `git diff --check` 通过。详见 [2026-12-01](work_logs/2026-12-01.md)。
 - 2026-11-30：新增元素替换掺杂方法 `doped`（`builders/doped.py`、`jobs.py`、`pipeline.py`、`scripts/doped/doped_builder.py`），
   支持块体/表面替换、近立方扩胞矩阵、分散/近邻/随机排布、统一 VASP `POTCAR` 元素顺序以及 `doped → amorphous_bulk`
@@ -94,6 +95,7 @@
 - [2026-11-25](work_logs/2026-11-25.md)
 - [2026-11-30](work_logs/2026-11-30.md)
 - [2026-12-01](work_logs/2026-12-01.md)
+- [2026-12-07](work_logs/2026-12-07.md)
 
 ## 相关长期文档
 

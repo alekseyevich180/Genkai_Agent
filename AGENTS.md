@@ -12,18 +12,21 @@ SAGE 把晶体和分子结构组装成气敏研究用的表面模型：先生成
   │   手写 / 复制配方          examples/recipes/*.yaml
   ▼
 流水线文件（顶层 pipeline: 步骤列表）——app/pipeline.py
-  │   按层级检查顺序：体相 amorphous_bulk → 表面 slab/amorphous_slab → 空位 vacancy → ALD ald
-  │   → 团簇 cluster → SAM sam → 吸附 adsorbate；relax 可插在任意一步之后
+  │   按层级检查顺序：[doped(体相) →] amorphous_bulk → slab/amorphous_slab/amorphous_surfaces
+  │   → vacancy/doped → ald/amorphous_interface → cluster/cluster_search → sam/sam_search → adsorbate
+  │   （relax 可插在任意一步之后；全部 14 种方法均已接入流水线）
   │   自动把上一步选中的结构接到下一步的输入；pick 选候选（first/序号/all/lowest_energy）
+  │   支持 mlip: auto / mlip_routes 按方法路由、--resume 断点续跑（保留上游校验和）
   │   每步之后补原子来源标签、补顶部真空、保留固定原子、记录谱系
   ▼
-每一步 = 一个普通任务（app/jobs.py）：按参数表和方法自己的 argparse 校验 → 在子进程（或 MLIP 环境）
-  │   里运行方法 → 读回全部结构做检查（原子过近、真空、固定原子）→ 写 manifest.json 和 run.log
+每一步 = 一个普通任务（app/jobs.py）：按参数表和方法自己的 argparse 校验（含物理任务头提示）→ 在子进程
+  │   （或 MLIP 环境）里运行方法 → 读回全部结构做检查 + 方法 manifest 物理告警升级（未收敛/未熔融/脱附/脱锚 → WARN）
+  │   → 写 manifest.json（含 job_fingerprint）和 run.log
   ▼
-方法（builders/ 生成结构；screening/relax.py 弛豫与单点；mlip/ 计算器、采样器、genkai.yaml 配置）
+方法（builders/ 生成结构；screening/ 能量搜索与弛豫；mlip/ 计算器、采样器、genkai.yaml 配置与路由）
   ▼
-输出：每步的 extxyz 候选 + manifest；最终 pipeline_structures.extxyz（每帧 pipeline_label 是谱系，
-      如 slab#0 > vacancy#1 > cluster#0 > adsorbate#0）+ pipeline_manifest.json
+输出：每步的 extxyz 候选（统一含 *_best.extxyz）+ manifest；最终 pipeline_structures.extxyz
+      + pipeline_manifest.json；可用 app/report.py（./genkai report）一键生成 REPORT.md、JSON 与顶/侧视图
 ```
 
 必须知道的约定：
@@ -37,10 +40,11 @@ SAGE 把晶体和分子结构组装成气敏研究用的表面模型：先生成
 - **最常用的命令**：
 
   ```bash
-  ./genkai random --list                        # 看库里能用的晶体、晶面、场景和分子
-  ./genkai random -n 10 --seed 7 -o random_jobs # 随机生成 10 个流水线
-  ./genkai check random_jobs/*.yaml             # 只检查
-  ./genkai run random_jobs/*.yaml               # 运行（MLIP 场景在服务器上运行）
+  ./genkai random --list                               # 看库里能用的晶体、晶面、场景和分子
+  ./genkai random -n 10 --seed 7 -o random_jobs        # 随机生成 10 个流水线
+  ./genkai check random_jobs/*.yaml                    # 只检查（含 MLIP 路由与物理提示）
+  ./genkai run --resume random_jobs/*.yaml             # 运行 / 断点续跑（MLIP 场景在服务器上运行）
+  ./genkai report random_jobs/runs/<任务名> --copy-structures  # 一键汇总报告与多视角预览图
   ```
 
 - **加一种新的建模方法**：在 `builders/` 写库函数与 `_build_parser()`/`main()`；给新原子打 `component` 标签，
@@ -91,20 +95,23 @@ SAGE 把晶体和分子结构组装成气敏研究用的表面模型：先生成
 
 - `src/genkai/modeling/surface/`（2026-11-24 按职责拆分；依赖方向
   `structure_io` ← `mlip` ← `builders` ← `screening` ← `app`）：
-  - `structure_io.py`：结构文件约定和结构检查，所有子包共用。
-  - `mlip/`：`calculators.py`（none/emt/MACE/UMA、任务头检查、证据等级）、`search_sampler.py`
-    （Optuna TPE 与共享周期 GP）、`mlip_config.py`（`genkai.yaml`、MLIP 运行环境选择、无模型环境检查、OOM 回退配置）。
-  - `builders/`：切面 `slab.py`、Materials Project 读取 `materials_project_slab.py`（需要联网，可选依赖
-    `mp-api`）、`substrate.py`、`sites.py`、空位 `vacancy.py`、吸附 `adsorbate.py`、SAM `sam.py`、
-    ALD `amorphous_overlayer.py`、纯非晶表面 `amorphous_slab.py`、团簇 `metal_cluster/`，以及
-    非晶块体 `amorphous_bulk.py`（2026-11-24：晶体 → 扩胞/密度缩放 → Langevin 熔融-淬火-退火 → 弛豫，
+  - `structure_io.py`：结构文件约定、真空层保障（`ensure_vacuum_gap`）和结构检查，所有子包共用。
+  - `mlip/`：`calculators.py`（none/emt/MACE/UMA、`relax_with_stats`、任务头检查、证据等级）、`search_sampler.py`
+    （Optuna TPE 与共享周期 GP）、`mlip_config.py`（`genkai.yaml`、可选 `routes:` 与 `mlip: auto` 方法路由、
+    `physical_suitability_advisory` 物理适用性提示、无模型环境检查、OOM 回退配置）。
+  - `builders/`：切面 `slab.py`（默认二维 Gauss 面内晶胞约化、`--orthogonalize-ab`、`--max-atoms`）、Materials Project 读取
+    `materials_project_slab.py`（需要联网，可选依赖 `mp-api`）、`substrate.py`（共享基底加载与 bulk 切面选项）、
+    `sites.py`、内置气体 `molecules.py`、空位 `vacancy.py`、元素替换掺杂 `doped.py`、吸附 `adsorbate.py`、
+    SAM `sam.py`、ALD `amorphous_overlayer.py`、纯非晶表面 `amorphous_slab.py`、团簇 `metal_cluster/`，以及
+    非晶块体 `amorphous_bulk.py`（晶体 → 扩胞/密度缩放 → Langevin 熔融-淬火-退火 → 弛豫，支持微扰与升温重试，
     输出可作为 `amorphous_slab`/ALD/`amorphous_screen` 的 `--amorphous`；需要有力的计算器，`none` 被拒绝，
     `--dry-run` 只准备超胞）。
   - `screening/`：SAM 锚定搜索 `sam_search.py`、非晶表面/界面筛选 `amorphous_screen.py`、团簇与岛放置搜索
-    `cluster_search.py`、多帧结构的弛豫/单点 `relax.py`（流水线按能量挑选和中间弛豫用）。
-  - `app/`：任务文件入口 `jobs.py`（console script `genkai-surface`，按模块名在子进程里启动各方法）、
-    流水线 `pipeline.py`（2026-11-24：`pipeline:` 文件自动串联各步骤，`check`/`run` 自动识别）、
-    随机生成 `random_jobs.py`（2026-11-25：`genkai-surface random` 从结构库按规则随机组合流水线）、
+    `cluster_search.py`、多帧结构的弛豫/单点 `relax.py`（流水线按能量挑选和中间弛豫用）；统一产出 `*_best.extxyz` 与收敛统计。
+  - `app/`：任务文件入口 `jobs.py`（console script `genkai-surface`，支持 `--resume` 断点续跑与 manifest 告警升级）、
+    流水线 `pipeline.py`（`pipeline:` 文件自动串联全部 14 种方法，支持 `mlip: auto` / `mlip_routes` 与上游校验和稳定续跑）、
+    随机生成 `random_jobs.py`（`genkai-surface random` 从结构库按规则随机组合流水线）、
+    一键汇总报告 `report.py`（`genkai-surface report`，支持 `pipeline`/`multi_step`/`single_job`，输出 `REPORT.md`、`report_summary.json`、顶/侧视 PNG 及可选结构归档）、
     安装向导 `setup.py`（`install.sh` 调用）。面向使用者统一走 `./genkai` / `genkai-surface`。
   - `executor.py`、`facade.py`：论文建模计划的 structure-only 执行。
   - 顶层的 `slab.py`、`jobs.py`、`metal_cluster/` 等旧路径是**转发模块**，只为服务器上已有脚本（hooks、
@@ -142,12 +149,8 @@ SAGE 把晶体和分子结构组装成气敏研究用的表面模型：先生成
   以及旧路径 `python -m` 仍可运行。
 - 公共 artifact 通过 `genkai.contracts` 和 `RunManifest` 传递。
 - 修改某个方法的命令行参数时，同步 `jobs.py` 的参数表；`tests/modeling/test_surface_jobs.py` 会检查。
-- 串联顺序（`app/pipeline.py` 的 `STEP_KINDS`）：体相 → 表面 → 空位 → ALD → 团簇 → SAM → 吸附；倒序需 `allow_order: true`。
-  新的结构生成方法要进入流水线时，在 `STEP_KINDS` 登记层级、输入参数、候选文件和新原子的 `component`，
-  并让方法写出保留固定原子和标签的 extxyz 候选文件。能量筛选方法还未接入流水线。
-- 流水线按能量挑选（第三期，2026-11-24）：`pick: lowest_energy`（`pick_count`）先用顶层 `mlip` 配置调用
-  `screening/relax.py` 弛豫全部候选，再按化学组成分组取最低；`method: relax` 是可放在任意位置的中间弛豫步。
-  能量只在同一步、同一分支、同一组成内比较，`relax` 拒绝 `calculator=none`。本机只用 EMT 测试这条路径。
+- 串联顺序（`app/pipeline.py` 的 `STEP_KINDS`）：`[doped(体相) →] amorphous_bulk → slab/amorphous_slab/amorphous_surfaces → vacancy/doped → ald/amorphous_interface → cluster/cluster_search → sam/sam_search → adsorbate`（`relax` 可放在任意一步之后）；倒序需 `allow_order: true`。全部 14 种方法均已接入流水线；新增方法进入流水线时需在 `STEP_KINDS` 登记层级、输入参数、候选文件和新原子的 `component`，并写出保留固定原子和标签的 extxyz 候选文件。
+- 流水线按能量挑选与续跑：`pick: lowest_energy`（`pick_count`）先用顶层 `mlip`（或 `mlip_routes.relax`）调用 `screening/relax.py` 弛豫全部候选，再按化学组成分组取最低；`method: relax` 是可放在任意位置的中间弛豫步。能量只在同一步、同一分支、同一组成内比较，`relax` 拒绝 `calculator=none`。`run --resume` 基于 `job_fingerprint`（兼容无指纹历史 manifest）跳过已完成且输入未变的步骤，并在流水线续跑时复用上游中间 extxyz 文件以保持下游 SHA-256 稳定。
 
 ### 结构文件约定
 
@@ -203,6 +206,11 @@ python -m genkai.modeling.surface.app.jobs check examples/surface_jobs/*.yaml
 - 同日加入 `sample/` 结构库与 `genkai-surface random` 后：`python -m pytest -q` 245 passed / 2 deselected；冒烟同上、逐项相同；
   随机覆盖测试 10 种晶体类型 × 全部结构场景（47 条）与 21 个氧化物 SAM、6 个硫化物 auto 位点逐一通过
   （失败项已修复或排除，见 `work_logs/2026-11-25.md`）。并行跑多个大体系时注意内存。
+- 2026-12-07（Linux + Python 3.12，完成实用性改进 1–5 项及跨板块连通性整理后）：
+  - `python -m pytest -q`：**289 passed, 1 skipped, 2 deselected**（含 `tests/architecture`、`test_usability_improvements.py` 12 项与 `test_cross_module_connectivity.py` 6 项）；
+  - 冒烟：`python scripts/run_modeling_smoke.py` **PASS 32 / WARN 0 / FAIL 0 / SKIP 2**（34/34 项）；
+  - 全部 30 份示例任务（`examples/surface_jobs/*.yaml` 11 份、`examples/recipes/*.yaml` 12 份、`examples/mlip_jobs/*.yaml` 7 份）`./genkai check` 全部通过；
+  - `./genkai report` 已在真实历史输出（`33` / `34` / `35` / `37` / `38` 及 Job 289 / 290）上验证。
 
 ## MLIP 测试规则
 

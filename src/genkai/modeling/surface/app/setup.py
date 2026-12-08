@@ -44,6 +44,10 @@ EMPTY_EXAMPLE = """
 #     model: uma-s-1p2
 #     task: omat
 #     device: cuda
+# # 可选：配合任务中的 mlip: auto 按建模方法自动选择不同配置（如体相用 omat、吸附用 oc25）
+# # routes:
+# #   amorphous_bulk: uma
+# #   adsorbate: uma_oc25
 """
 
 

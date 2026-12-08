@@ -21,8 +21,23 @@ profiles:
     backend: uma
     python: /path/to/uma/env/bin/python
     model: uma-s-1p2  # 也可填本地 .pt 检查点路径
-    task: omat       # 具体体系需要自行验证任务头
+    task: omat       # 适用于体相/非晶熔融-淬火/表面能；具体体系需自行验证任务头
     device: cuda
+  # 可选：为表面吸附/团簇/SAM 单独登记 oc25 任务头（配合任务中的 mlip: auto 或 routes）
+  # uma_oc25:
+  #   backend: uma
+  #   python: /path/to/uma/env/bin/python
+  #   model: uma-s-1p2
+  #   task: oc25
+  #   device: cuda
+# 可选：按建模方法路由 MLIP 配置；任务中写 mlip: auto 时优先按此表匹配，否则按任务头亲和自动选择。
+# routes:
+#   amorphous_bulk: uma
+#   amorphous_surfaces: uma
+#   amorphous_interface: uma
+#   adsorbate: uma_oc25
+#   cluster_search: uma_oc25
+#   sam_search: uma_oc25
 # 如果需要先激活环境，可在对应配置中加 launcher: [/path/to/start.sh]。
 # start.sh 应执行传入的命令，例如 conda activate 之后 exec "$@"。
 # 密钥使用启动进程的环境变量；不要写入本文件。

@@ -25,7 +25,7 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 
-from ..mlip.calculators import CALCULATORS, add_mace_arguments, build_calculator, evidence_for, relax
+from ..mlip.calculators import CALCULATORS, add_mace_arguments, build_calculator, evidence_for, relax_with_stats
 from ..structure_io import components, read_frames, sha256_of, write_frames, write_manifest
 
 GENERATOR = "genkai.modeling.surface.screening.relax"
@@ -72,8 +72,9 @@ def run_relax(
         atoms = frame.copy()
         info = dict(frame.info)
         clock = time.perf_counter()
-        energy = relax(atoms, calculator, fmax=settings.fmax, steps=settings.max_steps, cell=settings.relax_cell)
-        max_force = _max_force(atoms)
+        stats = relax_with_stats(atoms, calculator, fmax=settings.fmax, steps=settings.max_steps, cell=settings.relax_cell)
+        energy = stats["energy_eV"]
+        max_force = stats["max_force_eV_A"]
         out = atoms.copy()  # drops the calculator; per-atom arrays and constraints stay
         out.arrays.pop("momenta", None)
         out.info = info
@@ -85,7 +86,8 @@ def run_relax(
             "energy_eV": round(energy, 6),
             "energy_per_atom_eV": round(energy / len(out), 6),
             "max_force_eV_A": round(max_force, 5),
-            "converged": settings.max_steps == 0 or max_force <= settings.fmax * 1.0001,
+            "n_steps": int(stats["n_steps"]),
+            "converged": settings.max_steps == 0 or bool(stats["converged"]),
             "components": dict(Counter(components(out).tolist())),
             "label": info.get("pipeline_label"),
             "seconds": round(time.perf_counter() - clock, 2),

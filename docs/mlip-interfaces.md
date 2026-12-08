@@ -22,15 +22,17 @@
 
 安装后得到：
 
-- `genkai.yaml`：本机的 MLIP 环境、模型与默认参数；
-- `tasks/*.yaml`：11 种方法的参数文件，已填入仓库示例输入，可替换为自己的结构；
+- `genkai.yaml`：本机的 MLIP 环境、模型、可选分步路由（`routes`）与默认参数；
+- `tasks/*.yaml`：14 种方法的参数文件，已填入仓库示例输入，可替换为自己的结构；
 - `./genkai`：统一命令，无需激活 Python 环境。
 
 ```bash
-./genkai doctor                         # 检查配置、依赖和模型路径，不加载模型
-./genkai methods                        # 查看方法
-./genkai check tasks/sam_search.yaml     # 只检查参数和输入文件
-./genkai run tasks/sam_search.yaml       # 实际运行
+./genkai doctor                                    # 检查配置、依赖和模型路径，不加载模型
+./genkai methods                                   # 查看方法
+./genkai check tasks/sam_search.yaml               # 只检查参数、输入文件与任务头物理提示
+./genkai run tasks/sam_search.yaml                 # 实际运行
+./genkai run --resume tasks/my_pipeline.yaml       # 断点续跑（跳过已完成且输入未变的步骤）
+./genkai report runs/my_pipeline --copy-structures # 汇总报告、最优结构归档与预览图
 ```
 
 已有配置和任务文件不会被自动覆盖。更换 MLIP 的 Python 路径后运行
@@ -80,6 +82,9 @@ profiles:
 | `launcher` | 可选，例如 `[/path/to/start.sh]`，先激活环境再执行传入命令 |
 | `settings` | 可选的公共弛豫默认值：`fmax`、`max_steps`、`screen_steps`、`relax_steps` |
 | `oom_fallback` | 可选，CUDA UMA 显存不足时使用的同文件配置名称 |
+| 顶层 `routes` | 可选，按方法名映射配置名（如 `adsorbate: uma_oc25`、`amorphous_bulk: uma`），配合 `mlip: auto` 使用 |
+
+当 `genkai.yaml` 同时登记了 `omat`（适合体相/熔融/表面能）与 `oc25`（适合分子吸附/团簇/SAM）配置时，可在任务或流水线中写 `mlip: auto`（或在流水线顶层写 `mlip_routes:`）实现按步骤自动切换；若显式为 `adsorbate`/`cluster_search`/`sam_search` 选择了无 D3 的 `omat`（或为 `amorphous_bulk` 选择了 `oc25`），`./genkai check` 会输出非阻塞的 `[物理提示]`。
 
 在 CUDA UMA 配置中写 `oom_fallback: uma_small` 可以启用显存回退。
 把 `uma_small` 登记为同一个任务头的 CUDA UMA 配置，并选择较小的模型，例如 `uma-s-1p1`。
@@ -119,6 +124,7 @@ output: runs/my_sam
 | --- | --- |
 | `slab` | 填 `mlip: <名称>` 启用晶面/终止面的能量排序，默认不启用 |
 | `vacancy` | 填 `mlip: <名称>` 启用空位能量计算和弛豫 |
+| `doped` | 填 `mlip: <名称>` 启用掺杂构型的单点或弛豫（支持 `relax_cell`） |
 | `adsorbate` | 填 `mlip: <名称>` 启用吸附与覆盖度能量搜索 |
 | `sam_search` | SAM 锚定与覆盖度搜索，默认选择配置中的 default |
 | `amorphous_surfaces` | 非晶表面能筛选，默认选择 default |
@@ -148,8 +154,8 @@ GPU 计算在分配的 GPU 节点上运行同一条 `./genkai run ...` 命令；
 
 - `job_resolved.yaml`：实际任务及配置文件位置；
 - `run.log`：所选 Python 环境执行的输出；
-- `manifest.json`：模型、设备、环境版本、证据级别和结构检查；
-- 方法本身的能量表、结构和搜索清单。
+- `manifest.json`：模型、设备、环境版本、证据级别、结构检查、`job_fingerprint`（用于 `--resume` 断点续跑）与方法物理告警（未收敛、熔融不足、团簇脱附、SAM 脱锚会升级为 WARN）；
+- 方法本身的能量表、统一命名的最优结构（`*_best.extxyz`）和搜索清单；可用 `./genkai report <目录>` 一键汇总为 `REPORT.md` 与 `report_summary.json`。
 
 MLIP 结构标为 `mlip_predicted`；EMT 标为 `empirical_potential`。
 结构生成任务的模拟能量仍没有物理意义。失败任务不登记为成功的能量结果。

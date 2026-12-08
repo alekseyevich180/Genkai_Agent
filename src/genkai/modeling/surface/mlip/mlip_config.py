@@ -24,6 +24,68 @@ import yaml
 CONFIG_NAME = "genkai.yaml"
 BACKENDS = {"mace": "mace", "uma": "fairchem", "emt": "ase"}
 RELAX_DEFAULTS = {"fmax": 0.05, "max_steps": 200, "screen_steps": 20, "relax_steps": 0}
+SURFACE_ADSORPTION_METHODS = frozenset({"adsorbate", "cluster_search", "sam_search"})
+SURFACE_ENERGY_PICK_METHODS = frozenset({"adsorbate", "cluster", "cluster_search", "sam", "sam_search"})
+BULK_LATTICE_METHODS = frozenset(
+    {"amorphous_bulk", "slab", "vacancy", "doped", "relax", "amorphous_surfaces", "amorphous_interface"}
+)
+SYSTEM_TYPES: dict[str, str] = {
+    "auto": "按步骤方法默认路由（基底/体相走 omat，表面吸附/团簇/SAM 走 oc25）",
+    "inorganic": "非磁性无机固体/氧化物/硫化物表面（基底走 omat，吸附/团簇/SAM 走 oc25）",
+    "magnetic": "铁磁/反铁磁/强关联过渡金属氧化物（基底与空位用 omat 含自旋/+U；表面粗筛用 oc25 并提示自旋 DFT 复核）",
+    "catalysis": "多相催化/金属负载体系（表面、弛豫与吸附统一优先走 oc25 RPBE-D3 保持能量参考一致）",
+    "solvated": "固-液界面/显式水层/潮湿工况表面（优先走 oc25 显式溶剂化界面任务头）",
+    "molecule": "孤立分子/纯液态溶剂化离子簇/配合物（优先走 omol，支持电荷与自旋多重度）",
+    "mof": "MOF/沸石/COF 多孔框架气体吸附（优先走 odac PBE+D3）",
+    "molecular_crystal": "周期性有机分子晶体/有机半导体晶相（优先走 omc PBE+D3）",
+}
+
+
+def normalize_system_type(raw: Any) -> str:
+    """Validate and normalize a task-level ``system_type`` string."""
+    if raw is None:
+        return "auto"
+    if not isinstance(raw, str):
+        raise ValueError(f"system_type 必须为字符串；可选：{', '.join(SYSTEM_TYPES)}")
+    text = raw.strip().lower().replace("-", "_")
+    if text in {"", "null", "~"}:
+        return "auto"
+    if text not in SYSTEM_TYPES:
+        raise ValueError(f"未知的 system_type {raw!r}；可选：{', '.join(SYSTEM_TYPES)}")
+    return text
+
+
+def preferred_uma_tasks(
+    method_name: str,
+    system_type: str = "auto",
+    *,
+    context_method: str | None = None,
+) -> tuple[str, ...]:
+    """Return ordered preferred UMA task heads for ``(system_type, effective_method)``."""
+    effective = (context_method or method_name).strip().lower()
+    stype = normalize_system_type(system_type)
+    if effective == "amorphous_bulk":
+        if stype == "molecule":
+            return ("omol", "omat")
+        if stype == "molecular_crystal":
+            return ("omc", "omat")
+        return ("omat",)
+    if stype == "mof":
+        return ("odac", "oc25", "omat")
+    if stype == "molecular_crystal":
+        return ("omc", "oc25", "omat")
+    if stype == "molecule":
+        return ("omol", "oc25", "omat")
+    if stype == "solvated":
+        return ("oc25", "omol", "omat")
+    if stype == "catalysis":
+        return ("oc25", "oc20", "omat")
+    # auto, inorganic, magnetic: inorganic/magnetic bulk & slabs use omat; surface ads/cluster/SAM use oc25.
+    if effective in SURFACE_ENERGY_PICK_METHODS:
+        return ("oc25", "oc20")
+    if effective in BULK_LATTICE_METHODS:
+        return ("omat",)
+    return ()
 
 
 class MlipConfigError(ValueError):
@@ -121,6 +183,7 @@ class MlipConfig:
     path: Path
     default: str | None
     profiles: dict[str, MlipProfile]
+    routes: dict[str, str] = field(default_factory=dict)
 
     def select(self, name: str = "default") -> MlipProfile:
         selected = self.default if name == "default" else name
@@ -130,6 +193,135 @@ class MlipConfig:
                 f"可用：{', '.join(self.profiles) or '无'}。请编辑配置，或重新运行 ./install.sh。"
             )
         return self.profiles[selected]
+
+    def find_uma_profile_by_tasks(self, tasks: tuple[str, ...]) -> MlipProfile | None:
+        for task in tasks:
+            for profile in self.profiles.values():
+                if profile.backend == "uma" and profile.task == task:
+                    return profile
+        return None
+
+    def select_for_method(
+        self,
+        method_name: str,
+        requested: str = "default",
+        *,
+        system_type: str = "auto",
+        route_overrides: dict[str, str] | None = None,
+        context_method: str | None = None,
+    ) -> tuple[MlipProfile, str | None]:
+        """Select a profile for ``method_name``; ``requested='auto'`` routes by ``system_type`` and method stage."""
+        key = method_name.strip().lower()
+        ctx = context_method.strip().lower() if context_method else None
+        effective = ctx or key
+        stype = normalize_system_type(system_type)
+        overrides = {str(k).strip().lower(): str(v).strip() for k, v in (route_overrides or {}).items()}
+        if ctx and f"{ctx}.{key}" in overrides:
+            return self.select(overrides[f"{ctx}.{key}"]), f"mlip_routes.{ctx}.{key}"
+        if key in overrides:
+            return self.select(overrides[key]), f"mlip_routes.{key}"
+        if requested != "auto":
+            return self.select(requested), None
+
+        # 1. Explicit route in genkai.yaml (system.method > method > system_type > category).
+        for route_key in (
+            f"{stype}.{effective}" if stype != "auto" else None,
+            f"{stype}.{key}" if stype != "auto" else None,
+            effective if ctx else None,
+            key,
+            stype if stype != "auto" else None,
+        ):
+            if route_key and route_key in self.routes:
+                return self.select(self.routes[route_key]), f"genkai.yaml routes.{route_key}"
+        category = "surface" if effective in SURFACE_ENERGY_PICK_METHODS else "bulk"
+        if category in self.routes:
+            return self.select(self.routes[category]), f"genkai.yaml routes.{category}"
+        if category == "surface" and "adsorption" in self.routes:
+            return self.select(self.routes["adsorption"]), "genkai.yaml routes.adsorption"
+
+        # 2. Automatic UMA task-head routing driven by (system_type, effective_method).
+        label = f"{ctx}/{key}" if ctx and ctx != key else key
+        tag = f"auto[{stype}]" if stype != "auto" else "auto"
+        preferred = preferred_uma_tasks(key, stype, context_method=ctx)
+        if preferred:
+            picked = self.find_uma_profile_by_tasks(preferred)
+            if picked is not None:
+                return picked, f"{tag}({label} -> {picked.name}: uma/{picked.task})"
+
+        fallback = self.select("default")
+        return fallback, f"{tag}({label} -> default:{fallback.name})"
+
+
+def physical_suitability_advisory(
+    method_name: str,
+    profile: MlipProfile,
+    config: MlipConfig | None = None,
+    *,
+    include_d3: bool = False,
+    system_type: str = "auto",
+    context_method: str | None = None,
+) -> str | None:
+    """Return a non-blocking Chinese physical-suitability hint based on ``system_type``, method and UMA task head."""
+    if profile.backend != "uma":
+        return None
+    key = method_name.strip().lower()
+    effective = (context_method or key).strip().lower()
+    stype = normalize_system_type(system_type)
+
+    def _suggest(tasks: tuple[str, ...], fallback_text: str) -> str:
+        alt = config.find_uma_profile_by_tasks(tasks) if config is not None else None
+        if alt is not None:
+            return f"配置中已有 {alt.name}（uma/{alt.task}），建议使用 mlip: {alt.name} 或 mlip: auto"
+        return fallback_text
+
+    if effective == "amorphous_bulk" and stype not in {"molecule", "molecular_crystal"} and profile.task in {"oc20", "oc25", "odac"}:
+        return (
+            f"[物理提示] amorphous_bulk 当前使用 {profile.name}（uma/{profile.task}）；"
+            f"{_suggest(('omat',), '无机体相熔融-淬火通常建议使用 uma/omat 任务头')}。"
+        )
+
+    if stype == "mof" and profile.task != "odac":
+        return (
+            f"[物理提示] system_type=mof 当前使用 {profile.name}（uma/{profile.task}）；"
+            f"{_suggest(('odac', 'oc25'), 'MOF/沸石多孔吸附建议在 genkai.yaml 配置 uma/odac（PBE+D3）任务头')}。"
+        )
+    if stype == "molecular_crystal" and profile.task != "omc":
+        return (
+            f"[物理提示] system_type=molecular_crystal 当前使用 {profile.name}（uma/{profile.task}）；"
+            f"{_suggest(('omc', 'oc25'), '周期性有机分子晶体建议在 genkai.yaml 配置 uma/omc（PBE+D3）任务头')}。"
+        )
+    if stype == "molecule" and profile.task != "omol":
+        return (
+            f"[物理提示] system_type=molecule 当前使用 {profile.name}（uma/{profile.task}）；"
+            f"{_suggest(('omol', 'oc25'), '孤立分子/溶液团簇建议在 genkai.yaml 配置 uma/omol（ωB97M-V，支持电荷与自旋）')}。"
+        )
+    if stype == "solvated" and profile.task in {"omat", "oc20"}:
+        return (
+            f"[物理提示] system_type=solvated 当前使用 {profile.name}（uma/{profile.task}，不含显式溶剂化界面与 D3 色散）；"
+            f"{_suggest(('oc25',), '固-液/显式水层界面建议配置 uma/oc25（RPBE-D3 含溶剂化界面）')}。"
+        )
+    if stype == "magnetic":
+        if effective in BULK_LATTICE_METHODS and profile.task in {"oc20", "oc25", "odac", "omc"}:
+            return (
+                f"[物理提示] system_type=magnetic 的 {effective} 阶段当前使用 {profile.name}（uma/{profile.task}，无自旋极化与 +U）；"
+                f"{_suggest(('omat',), '磁性氧化物体相/晶面/空位建议使用含自旋极化与 PBE+U 的 uma/omat')}。"
+            )
+        if effective in SURFACE_ENERGY_PICK_METHODS and profile.task in {"oc25", "oc20"}:
+            return (
+                f"[物理提示] system_type=magnetic 的 {effective} 阶段使用 {profile.name}（uma/{profile.task}，含色散且无 +U 跳变，适合构型粗筛）；"
+                "注意该任务头无自旋极化，磁性位点或顺磁气体（O2/NO/NO2）最终精算建议用自旋极化 DFT+U+D3 复核。"
+            )
+    if stype == "catalysis" and effective != "amorphous_bulk" and profile.task == "omat" and not include_d3:
+        return (
+            f"[物理提示] system_type=catalysis 的 {effective} 阶段当前使用 {profile.name}（uma/omat，无 D3 且存在 +U 边界）；"
+            f"{_suggest(('oc25', 'oc20'), '多相催化体系建议统一使用 uma/oc25（RPBE-D3）保持能量参考一致')}。"
+        )
+    if effective in SURFACE_ENERGY_PICK_METHODS and profile.task == "omat" and not include_d3:
+        return (
+            f"[物理提示] {effective} 当前使用 {profile.name}（uma/omat，无 D3 色散修正，且对部分过渡金属/氧化物可能出现 PBE+U 跳变）；"
+            f"{_suggest(('oc25', 'oc20'), '可考虑配置 oc25（RPBE-D3）任务头或开启色散修正')}。"
+        )
+    return None
 
 
 def find_config(source: Path, explicit: str | Path | None = None) -> Path:
@@ -159,7 +351,7 @@ def load_config(path: str | Path) -> MlipConfig:
         data = _mapping(yaml.safe_load(path.read_text(encoding="utf-8")), str(path))
     except (OSError, yaml.YAMLError) as exc:
         raise MlipConfigError(f"无法读取 MLIP 配置 {path}：{exc}") from exc
-    unknown = set(data) - {"version", "default", "profiles"}
+    unknown = set(data) - {"version", "default", "profiles", "routes"}
     if unknown:
         raise MlipConfigError(f"{path} 中有未知配置项：{', '.join(sorted(unknown))}")
     if type(data.get("version", 1)) is not int or data.get("version", 1) != 1:
@@ -238,7 +430,16 @@ def load_config(path: str | Path) -> MlipConfig:
     default = data.get("default")
     if default is not None and (not isinstance(default, str) or default not in profiles):
         raise MlipConfigError("default 必须是 profiles 中的一个配置名称，或填 null。")
-    return MlipConfig(path, default, profiles)
+    routes_raw = data.get("routes")
+    routes: dict[str, str] = {}
+    if routes_raw is not None:
+        for route_key, target_name in _mapping(routes_raw, "routes").items():
+            if not isinstance(route_key, str) or not route_key.strip():
+                raise MlipConfigError("routes 的键必须为方法名或类别名（如 surface / bulk / adsorbate）。")
+            if not isinstance(target_name, str) or target_name not in profiles:
+                raise MlipConfigError(f"routes.{route_key} 必须指向 profiles 中已定义的配置名称。")
+            routes[route_key.strip().lower()] = target_name
+    return MlipConfig(path, default, profiles, routes=routes)
 
 
 PROBE_CODE = '''

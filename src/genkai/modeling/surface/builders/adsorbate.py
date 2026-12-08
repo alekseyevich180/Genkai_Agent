@@ -23,7 +23,7 @@ from ..mlip.calculators import (
     resolve_mace_model,
 )
 from ..mlip.search_sampler import DEFAULT_SAMPLER, add_sampler_argument, make_sampler
-from ..structure_io import CLASH_RATIO, components, has_components, label_components, write_frames
+from ..structure_io import CLASH_RATIO, components, ensure_vacuum_gap, has_components, label_components, write_frames
 from .molecules import load_molecule
 
 CONFIG = {
@@ -846,6 +846,7 @@ def run_adsorbate_landscape(
         calculator=calculator,
         args=args,
     )
+    ensure_vacuum_gap(single_best, min_vacuum=10.0)
     write(args.output_dir / "single_adsorbate_best.cif", single_best)
     single_best_frame = single_best.copy()
     single_best_frame.calc = None
@@ -877,6 +878,7 @@ def run_adsorbate_landscape(
                 e_ads_total = e_total - e_slab - count * e_mol
                 coverage = count / max_adsorbates
                 structure_id += 1
+                ensure_vacuum_gap(structure, min_vacuum=10.0)
                 structure_path = structures_dir / f"{args.structure_prefix}_{structure_id}.cif"
                 write(structure_path, structure)
                 structure_paths.append(structure_path)

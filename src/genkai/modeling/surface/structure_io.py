@@ -308,6 +308,33 @@ def read_frames(path: str | Path) -> list[Atoms]:
     return [sanitize_atoms_info(frame) for frame in frame_list]
 
 
+def ensure_vacuum_gap(atoms: Atoms, min_vacuum: float = 10.0) -> float:
+    """Extend an orthogonal c axis along +z so at least ``min_vacuum`` A of vacuum remain.
+
+    Leaves non-periodic structures or cells whose c axis is tilted relative to z untouched.
+    Returns the height added to ``c`` in Angstrom (0.0 when already sufficient).
+    """
+    if len(atoms) == 0 or not bool(atoms.pbc.any()) or atoms.cell.rank < 3:
+        return 0.0
+    cell = atoms.cell.array.copy()
+    if np.abs(cell[2, :2]).max() > 1e-4 or np.abs(cell[:2, 2]).max() > 1e-4 or cell[2, 2] <= 0:
+        return 0.0
+    z = atoms.positions[:, 2]
+    z_min = float(z.min())
+    z_max = float(z.max())
+    # Ensure both periodic gap (cell_z - span) and top clearance (cell_z - z_max) satisfy min_vacuum
+    # when slab is placed near the bottom, without ever shrinking c.
+    needed_top = z_max + min_vacuum
+    needed_span = (z_max - z_min) + min_vacuum
+    needed = max(needed_top, needed_span) if z_min >= -1e-4 else needed_span
+    if needed <= cell[2, 2] + 1e-9:
+        return 0.0
+    added = needed - float(cell[2, 2])
+    cell[2, 2] = needed
+    atoms.set_cell(cell, scale_atoms=False)
+    return float(added)
+
+
 def frame_metrics(atoms: Atoms) -> dict[str, Any]:
     """Atom count, formula, smallest contact ratio, largest vacuum gap along c and fixed-atom count."""
     from ase.constraints import FixAtoms
