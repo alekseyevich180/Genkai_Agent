@@ -84,7 +84,19 @@ profiles:
 | `oom_fallback` | 可选，CUDA UMA 显存不足时使用的同文件配置名称 |
 | 顶层 `routes` | 可选，按方法名映射配置名（如 `adsorbate: uma_oc25`、`amorphous_bulk: uma`），配合 `mlip: auto` 使用 |
 
-当 `genkai.yaml` 同时登记了 `omat`（适合体相/熔融/表面能）与 `oc25`（适合分子吸附/团簇/SAM）配置时，可在任务或流水线中写 `mlip: auto`（或在流水线顶层写 `mlip_routes:`）实现按步骤自动切换；若显式为 `adsorbate`/`cluster_search`/`sam_search` 选择了无 D3 的 `omat`（或为 `amorphous_bulk` 选择了 `oc25`），`./genkai check` 会输出非阻塞的 `[物理提示]`。
+当 `genkai.yaml` 登记了多个 UMA 任务头（`omat`、`oc25`、`omol`、`odac`、`omc`）时，可在任务或流水线顶层手动设置 `system_type` 并配合 `mlip: auto`（或 `mlip_routes:`）实现按“体系类型 × 计算阶段”自动切换：
+
+| `system_type` | 适用体系 | `mlip: auto` 路由规则 |
+| --- | --- | --- |
+| `inorganic` / `auto` | 非磁性无机固体/氧化物/硫化物表面 | 体相/晶面/空位/无机界面 → `omat`；吸附/团簇/SAM（含 `pick: lowest_energy`）→ `oc25` |
+| `magnetic` | 铁磁/反铁磁过渡金属氧化物（如 `Fe2O3`、`Cr2O3`、`NiO`、`MgFe2O4`） | 体相/晶面/空位 → `omat`（含自旋/+U）；表面吸附/团簇/SAM → `oc25`（色散粗筛，并在 `check` 与 `REPORT.md` 提示自旋 DFT+U+D3 复核） |
+| `catalysis` | 多相催化/金属负载表面 | 表面、弛豫与吸附优先统一走 `oc25`（RPBE-D3，避免 +U 跳变），体相熔融仍走 `omat` |
+| `solvated` | 固-液界面/显式水层/潮湿工况 | 优先走 `oc25`（含显式溶剂化界面） |
+| `molecule` | 孤立分子/溶液团簇/配合物 | 优先走 `omol`（$\omega$B97M-V） |
+| `mof` | MOF/沸石多孔框架吸附 | 优先走 `odac`（PBE+D3） |
+| `molecular_crystal` | 周期性有机分子晶体 | 优先走 `omc`（PBE+D3） |
+
+若某一步显式选择了与 `system_type` 或阶段不匹配的任务头（如磁性氧化物体相误用非自旋 `oc25`，或吸附误用无 D3 的 `omat`），`./genkai check` 会输出非阻塞的 `[物理提示]`。
 
 在 CUDA UMA 配置中写 `oom_fallback: uma_small` 可以启用显存回退。
 把 `uma_small` 登记为同一个任务头的 CUDA UMA 配置，并选择较小的模型，例如 `uma-s-1p1`。

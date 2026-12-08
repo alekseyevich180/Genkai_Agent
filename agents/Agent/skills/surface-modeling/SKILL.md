@@ -652,8 +652,10 @@ genkai-surface report runs/my_run --copy-structures # summarize best structures,
   Without `mlip` the runner appends `--calculator=none` (and `--max-steps=0` or
   `--relax-steps=0` where they exist). Methods that need an MLIP profile from `genkai.yaml`:
   `sam_search`, `amorphous_surfaces`, `amorphous_interface`, `cluster_search`, `amorphous_bulk`
-  and `relax`. `mlip: auto` (together with optional `routes:` in `genkai.yaml`) routes each method to
-  its preferred profile/UMA task head. Materials Project keys are rejected.
+  and `relax`. `mlip: auto` combined with optional `system_type:` (`auto`, `inorganic`, `magnetic`,
+  `catalysis`, `solvated`, `molecule`, `mof`, `molecular_crystal`) and `routes:` in `genkai.yaml`
+  routes each method to its matching UMA task head (`omat`/`oc25`/`omol`/`odac`/`omc`) and emits
+  non-blocking physical advisories. Materials Project keys are rejected.
 - Each job file key maps to one CLI flag through the option table in `jobs.py`; defaults
   and choices come from the method's own `_build_parser()`. When a method CLI changes,
   update the table; `tests/modeling/test_surface_jobs.py` fails on unknown flags.
@@ -671,7 +673,9 @@ owner is `genkai.modeling.surface.app.pipeline`, started by the same
   `slab`/`amorphous_slab`/`amorphous_surfaces` -> `vacancy`/`doped` -> `ald`/`amorphous_interface` ->
   `cluster`/`cluster_search` -> `sam`/`sam_search` -> `adsorbate` (`relax` is allowed after any step).
   All 14 methods are wired into `STEP_KINDS`; only the first step names its input.
-  Top-level `mlip: auto` or `mlip_routes:` assigns method-specific MLIP profiles per step.
+  Top-level `system_type:` (inheritable and overridable per step) together with `mlip: auto` or
+  `mlip_routes:` assigns system-aware MLIP profiles per step (including `pick: lowest_energy`
+  relaxations for `sam`/`cluster` vs `vacancy`).
   `run --resume` skips completed unchanged steps and preserves intermediate candidate checksums.
 - `pick`: `first` (default), an index or index list, `all` (each candidate becomes a
   branch; `max_branches`, default 20), or `lowest_energy`: the candidates are relaxed with

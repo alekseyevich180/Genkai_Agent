@@ -506,6 +506,11 @@ def generate_report(
         mlip_info = meta.get("mlip") if isinstance(meta.get("mlip"), dict) else None
         if mlip_info and calculator == "uma" and mlip_info.get("task") in {"oc25", "oc20"}:
             used_nonspin_surface = True
+        else:
+            energy_meta = ((_load_json(rd / "energy" / "manifest.json") or {}).get("metadata") or {})
+            energy_mlip = energy_meta.get("mlip") if isinstance(energy_meta.get("mlip"), dict) else None
+            if energy_mlip and energy_meta.get("calculator") == "uma" and energy_mlip.get("task") in {"oc25", "oc20"}:
+                used_nonspin_surface = True
         model_label = (
             f"{mlip_info.get('profile')} ({calculator}/{mlip_info.get('task') or mlip_info.get('model')})"
             if mlip_info

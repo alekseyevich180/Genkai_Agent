@@ -16,7 +16,7 @@ SAGE 把晶体和分子结构组装成气敏研究用的表面模型：先生成
   │   → vacancy/doped → ald/amorphous_interface → cluster/cluster_search → sam/sam_search → adsorbate
   │   （relax 可插在任意一步之后；全部 14 种方法均已接入流水线）
   │   自动把上一步选中的结构接到下一步的输入；pick 选候选（first/序号/all/lowest_energy）
-  │   支持 mlip: auto / mlip_routes 按方法路由、--resume 断点续跑（保留上游校验和）
+  │   支持 system_type + mlip: auto / mlip_routes 按体系与阶段二维路由、--resume 断点续跑（保留上游校验和）
   │   每步之后补原子来源标签、补顶部真空、保留固定原子、记录谱系
   ▼
 每一步 = 一个普通任务（app/jobs.py）：按参数表和方法自己的 argparse 校验（含物理任务头提示）→ 在子进程
@@ -97,8 +97,8 @@ SAGE 把晶体和分子结构组装成气敏研究用的表面模型：先生成
   `structure_io` ← `mlip` ← `builders` ← `screening` ← `app`）：
   - `structure_io.py`：结构文件约定、真空层保障（`ensure_vacuum_gap`）和结构检查，所有子包共用。
   - `mlip/`：`calculators.py`（none/emt/MACE/UMA、`relax_with_stats`、任务头检查、证据等级）、`search_sampler.py`
-    （Optuna TPE 与共享周期 GP）、`mlip_config.py`（`genkai.yaml`、可选 `routes:` 与 `mlip: auto` 方法路由、
-    `physical_suitability_advisory` 物理适用性提示、无模型环境检查、OOM 回退配置）。
+    （Optuna TPE 与共享周期 GP）、`mlip_config.py`（`genkai.yaml`、任务级 `system_type` 分类 + `routes:` + `mlip: auto`
+    二维任务头路由、`physical_suitability_advisory` 物理适用性提示、无模型环境检查、OOM 回退配置）。
   - `builders/`：切面 `slab.py`（默认二维 Gauss 面内晶胞约化、`--orthogonalize-ab`、`--max-atoms`）、Materials Project 读取
     `materials_project_slab.py`（需要联网，可选依赖 `mp-api`）、`substrate.py`（共享基底加载与 bulk 切面选项）、
     `sites.py`、内置气体 `molecules.py`、空位 `vacancy.py`、元素替换掺杂 `doped.py`、吸附 `adsorbate.py`、
@@ -206,11 +206,10 @@ python -m genkai.modeling.surface.app.jobs check examples/surface_jobs/*.yaml
 - 同日加入 `sample/` 结构库与 `genkai-surface random` 后：`python -m pytest -q` 245 passed / 2 deselected；冒烟同上、逐项相同；
   随机覆盖测试 10 种晶体类型 × 全部结构场景（47 条）与 21 个氧化物 SAM、6 个硫化物 auto 位点逐一通过
   （失败项已修复或排除，见 `work_logs/2026-11-25.md`）。并行跑多个大体系时注意内存。
-- 2026-12-07（Linux + Python 3.12，完成实用性改进 1–5 项及跨板块连通性整理后）：
-  - `python -m pytest -q`：**289 passed, 1 skipped, 2 deselected**（含 `tests/architecture`、`test_usability_improvements.py` 12 项与 `test_cross_module_connectivity.py` 6 项）；
+- 2026-12-08（Linux + Python 3.12，新增任务文件级 `system_type` 二维 UMA 任务头路由与物理提示后）：
+  - `python -m pytest -q`：**291 passed, 1 skipped, 2 deselected**（含 `tests/architecture` 32 项、`test_usability_improvements.py` 12 项与 `test_cross_module_connectivity.py` 8 项）；
   - 冒烟：`python scripts/run_modeling_smoke.py` **PASS 32 / WARN 0 / FAIL 0 / SKIP 2**（34/34 项）；
-  - 全部 30 份示例任务（`examples/surface_jobs/*.yaml` 11 份、`examples/recipes/*.yaml` 12 份、`examples/mlip_jobs/*.yaml` 7 份）`./genkai check` 全部通过；
-  - `./genkai report` 已在真实历史输出（`33` / `34` / `35` / `37` / `38` 及 Job 289 / 290）上验证。
+  - 外部 5 任务头 `genkai-small.yaml` `doctor` 5/5 通过，20 项粗筛任务 YAML `wu_12.sh --check --task all` **PASS=20 / FAIL=0**。
 
 ## MLIP 测试规则
 

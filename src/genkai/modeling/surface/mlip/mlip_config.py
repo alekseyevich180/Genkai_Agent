@@ -27,7 +27,17 @@ RELAX_DEFAULTS = {"fmax": 0.05, "max_steps": 200, "screen_steps": 20, "relax_ste
 SURFACE_ADSORPTION_METHODS = frozenset({"adsorbate", "cluster_search", "sam_search"})
 SURFACE_ENERGY_PICK_METHODS = frozenset({"adsorbate", "cluster", "cluster_search", "sam", "sam_search"})
 BULK_LATTICE_METHODS = frozenset(
-    {"amorphous_bulk", "slab", "vacancy", "doped", "relax", "amorphous_surfaces", "amorphous_interface"}
+    {
+        "amorphous_bulk",
+        "amorphous_slab",
+        "slab",
+        "vacancy",
+        "doped",
+        "ald",
+        "relax",
+        "amorphous_surfaces",
+        "amorphous_interface",
+    }
 )
 SYSTEM_TYPES: dict[str, str] = {
     "auto": "按步骤方法默认路由（基底/体相走 omat，表面吸附/团簇/SAM 走 oc25）",

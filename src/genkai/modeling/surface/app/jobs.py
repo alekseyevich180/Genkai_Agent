@@ -744,20 +744,21 @@ def _load_documents(path: Path) -> list[tuple[int | None, Any]]:
     if "pipeline" in data:
         raise JobFileError(path, [f"这是流水线文件；请用 `{PROG} check` 或 `{PROG} run`（会自动识别），不要按普通任务读取"])
     if "jobs" in data:
-        extra = sorted(set(data) - {"jobs", "system_type"})
+        extra = sorted(set(data) - {"jobs", "system_type", "config"})
         if extra:
-            raise JobFileError(path, [f"使用 jobs 列表时，顶层只能有 jobs 和可选 system_type，多出了：{', '.join(extra)}"])
+            raise JobFileError(path, [f"使用 jobs 列表时，顶层只能有 jobs 和可选 system_type/config，多出了：{', '.join(extra)}"])
         jobs = data["jobs"]
         if not isinstance(jobs, list) or not jobs or not all(isinstance(item, dict) for item in jobs):
             raise JobFileError(path, ["jobs 需要是任务列表，每一项以 “- method: ...” 开头"])
-        top_system_type = data.get("system_type")
-        if top_system_type is not None:
+        top_defaults = {k: data[k] for k in ("system_type", "config") if data.get(k) is not None}
+        if top_defaults:
             merged: list[tuple[int | None, Any]] = []
             for idx, item in enumerate(jobs):
-                if "system_type" not in item and "system-type" not in item:
-                    merged.append((idx, {"system_type": top_system_type, **item}))
-                else:
-                    merged.append((idx, item))
+                item_copy = dict(item)
+                for k, v in top_defaults.items():
+                    if k not in item_copy and k.replace("_", "-") not in item_copy:
+                        item_copy[k] = v
+                merged.append((idx, item_copy))
             return merged
         return list(enumerate(jobs))
     return [(None, data)]

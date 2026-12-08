@@ -23,21 +23,38 @@ profiles:
     model: uma-s-1p2  # 也可填本地 .pt 检查点路径
     task: omat       # 适用于体相/非晶熔融-淬火/表面能；具体体系需自行验证任务头
     device: cuda
-  # 可选：为表面吸附/团簇/SAM 单独登记 oc25 任务头（配合任务中的 mlip: auto 或 routes）
-  # uma_oc25:
+  # 可选：按体系类型登记更多 UMA 任务头（同一个 uma-s-1p2 模型内置全部任务头，
+  # 配合任务文件中的 system_type + mlip: auto 自动分流）：
+  # uma_oc25:   # 催化表面 / 吸附 / 团簇 / SAM / 显式水层固液界面 (RPBE+D3)
   #   backend: uma
   #   python: /path/to/uma/env/bin/python
   #   model: uma-s-1p2
   #   task: oc25
   #   device: cuda
-# 可选：按建模方法路由 MLIP 配置；任务中写 mlip: auto 时优先按此表匹配，否则按任务头亲和自动选择。
+  # uma_omol:   # 孤立分子 / 溶液离子簇 / 配合物 (system_type: molecule)
+  #   backend: uma
+  #   python: /path/to/uma/env/bin/python
+  #   model: uma-s-1p2
+  #   task: omol
+  #   device: cuda
+  # uma_odac:   # MOF / 沸石多孔框架吸附 (system_type: mof)
+  #   backend: uma
+  #   python: /path/to/uma/env/bin/python
+  #   model: uma-s-1p2
+  #   task: odac
+  #   device: cuda
+  # uma_omc:    # 周期性有机分子晶体 (system_type: molecular_crystal)
+  #   backend: uma
+  #   python: /path/to/uma/env/bin/python
+  #   model: uma-s-1p2
+  #   task: omc
+  #   device: cuda
+# 可选：显式覆盖路由表；任务中写 mlip: auto 时优先按 routes（支持 "system_type.method" / "method" / "system_type"）
+# 匹配，否则按 (system_type, 步骤阶段) 的 UMA 任务头亲和自动选择。
 # routes:
 #   amorphous_bulk: uma
-#   amorphous_surfaces: uma
-#   amorphous_interface: uma
 #   adsorbate: uma_oc25
-#   cluster_search: uma_oc25
-#   sam_search: uma_oc25
+#   mof: uma_odac
 # 如果需要先激活环境，可在对应配置中加 launcher: [/path/to/start.sh]。
 # start.sh 应执行传入的命令，例如 conda activate 之后 exec "$@"。
 # 密钥使用启动进程的环境变量；不要写入本文件。

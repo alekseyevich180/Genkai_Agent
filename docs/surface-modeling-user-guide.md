@@ -223,7 +223,7 @@ pipeline:
 - **ALD 的限制**：已有团簇、SAM 或分子时，全覆盖膜（overcoat）不能做，会报错；岛状覆盖会避开它们。
   ALD 岛为了留出间距可能扩大面内超胞，前面加上的团簇等会随超胞一起重复（覆盖度不变）。
 - **真空**：每一步后自动把顶部真空补到 `min_vacuum`（默认 10 Å）；固定原子保持不变。
-- **分步路由与自动选型**：顶层可写 `mlip: auto`（按 `genkai.yaml` 的 `routes:` 或 UMA 任务头亲和自动匹配，如体相用 `omat`、吸附/团簇/SAM 用 `oc25`），或写 `mlip_routes: {amorphous_bulk: uma, adsorbate: uma_oc25}` 为特定步骤指定不同配置。
+- **体系分类与分步路由**：可在任务/流水线顶层手动设置 `system_type:`（`auto`、`inorganic`、`magnetic`、`catalysis`、`solvated`、`molecule`、`mof`、`molecular_crystal`，单步也可单独覆盖），并配合 `mlip: auto` 按“体系类型 × 计算阶段”自动匹配 `genkai.yaml` 中的 UMA 任务头（`omat`/`oc25`/`omol`/`odac`/`omc`；`sam`/`cluster` 的 `pick: lowest_energy` 也会自动走 `oc25`）；也可用 `mlip_routes:` 显式覆写特定步骤。
 - **断点续跑**：长流水线中途因超时/参数微调中断后，执行 `./genkai run --resume <文件>.yaml`，已完成且参数与输入未变的步骤会自动跳过并保留已有输出，仅从中断或改动处继续。
 - **结果**：`<output>/pipeline_structures.extxyz` 是全部最终结构，每个结构的 `pipeline_label` 记录来源，
   如 `slab#0 > vacancy#1 > cluster#0 > adsorbate#0`；`pipeline_manifest.json` 记录每一步的运行、候选、
